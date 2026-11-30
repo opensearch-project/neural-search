@@ -25,10 +25,7 @@ import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TotalHits;
-import org.opensearch.ExceptionsHelper;
-import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
-import org.opensearch.action.search.MultiSearchRequest;
 import org.opensearch.action.search.MultiSearchResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
@@ -41,10 +38,13 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.LoggingDeprecationHandler;
 import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.core.ParseField;
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.ParsingException;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentLocation;
@@ -68,6 +68,7 @@ import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.ScoreSortBuilder;
 import org.opensearch.search.sort.SortBuilder;
 import org.opensearch.search.sort.SortOrder;
+import org.opensearch.transport.client.Client;
 
 import lombok.AccessLevel;
 import lombok.Getter;
@@ -77,6 +78,8 @@ import lombok.experimental.Accessors;
 import lombok.extern.log4j.Log4j2;
 import org.opensearch.neuralsearch.fusion.ScalarNormalizer;
 import org.opensearch.neuralsearch.fusion.ScalarNormalizers;
+import org.opensearch.neuralsearch.processor.NormalizationProcessor;
+import org.opensearch.neuralsearch.processor.RRFProcessor;
 import org.opensearch.neuralsearch.processor.normalization.ScoreNormalizationFactory;
 import org.opensearch.neuralsearch.processor.normalization.L2ScoreNormalizationTechnique;
 import org.opensearch.neuralsearch.processor.normalization.ZScoreNormalizationTechnique;
@@ -133,8 +136,9 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     private List<Float> weights;
 
     /**
-     * Resolver (fused) mode config: the raw inline {@code fusion} block from the query body. Its <b>presence</b> is the
-     * resolver on/off flag; its <b>shape</b> carries the config. {@code null} = classic hybrid (byte-identical wire
+     * Resolver (fused) mode config: the raw inline {@code fusion} block from the query body, or the empty block
+     * {@link DefaultFusion} sets on a copy of a classic hybrid that no search pipeline would combine. Its <b>presence</b> is
+     * the resolver on/off flag; its <b>shape</b> carries the config. {@code null} = classic hybrid (byte-identical wire
      * form). A string {@code "pipeline"} is normalized to {@code {source: "pipeline"}} at parse.
      *
      * <p>A well-formed {@code fusion} block drives execution: {@link #doRewrite} routes to {@link #doRewriteFused}, which
@@ -156,7 +160,7 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     /**
      * Fusion config projected onto this builder by an <b>enclosing</b> fused hybrid, when this builder is one of its legs.
      * A leg sub-search runs with the search pipeline pinned to {@code _none} (see
-     * {@link HybridFusionOrchestrator#buildLegMultiSearch}), so a nested fused hybrid cannot resolve its own config from
+     * {@link CandidateScope#newLegRequest}), so a nested fused hybrid cannot resolve its own config from
      * the leg request; the enclosing rewrite hands down the config it already resolved from the user's request instead.
      * Only ever set on a private copy made by {@link #withResolvedFusionSpec}, never parsed, never serialized, and
      * deliberately absent from {@link #doEquals}/{@link #doHashCode} — exactly like {@link #fusedSupplier}.
@@ -186,6 +190,19 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     @Getter(AccessLevel.NONE)
     @Setter(AccessLevel.NONE)
     private boolean requestOptionsAccepted;
+
+    /**
+     * Set only on the copy {@link DefaultFusion} makes of a classic hybrid that no search pipeline would combine: the request
+     * source as the caller submitted it, whose query is the classic hybrid this builder copies with {@code fusion: {}}. Its
+     * presence says that the fusion block came from the coordinator rather than from the request; it is read to explain a
+     * fused-mode refusal or failure in those terms, and for the profile's {@code default_fusion} flag. Never parsed, never
+     * serialized, absent from {@link #doEquals}/{@link #doHashCode}, like {@link #requestOptionsAccepted} — so a search request
+     * processor that rebuilds the source from its JSON turns the copy into an explicit {@code fusion: {}}, answered and
+     * counted as one.
+     */
+    @Getter(AccessLevel.PACKAGE)
+    @Setter(AccessLevel.NONE)
+    private SearchSourceBuilder submittedSource;
 
     /**
      * Where to publish this fused hybrid's leg profile trees. The setter is {@code HybridQuerySearchRequestFilter}'s attach
@@ -290,6 +307,36 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         "[%s] query [%s] (resolver/fused mode) must self-erase at the coordinator and must not reach a shard";
     public static final String ERROR_MSG_MIXED_HYBRID_NESTING =
         "a [%s] query without [%s] cannot be nested in a [%s] query with [%s], or the other way around; use [%s] on both";
+    /**
+     * What anything fused mode says about a classic hybrid that runs with the default fusion ({@link DefaultFusion}) starts
+     * with: the request never wrote {@code fusion}, so what fused mode says about it needs to say why fused mode ran.
+     */
+    private static final String DEFAULT_FUSION_EXPLANATION =
+        "[%s] query without [%s] runs in fusion mode with the default techniques when no [%s] or [%s] applies to the request";
+    /**
+     * A refusal from the first round of the coordinator rewrite: fused mode will not serve the request's shape and classic
+     * mode would have, so attaching one of those processors is a remedy.
+     */
+    private static final String ERROR_MSG_DEFAULT_FUSION = DEFAULT_FUSION_EXPLANATION
+        + "; attach a search pipeline with one of these processors to run it in classic mode. In fusion mode: %s";
+    /**
+     * A leg of the fan-out failed at a status that says the request itself is at fault — a query the shards reject, a model
+     * that is gone, an index that does not exist. The explanation without a remedy: classic mode would run the same
+     * sub-query and fail the same way, so pointing at a search pipeline would promise a cure that does not exist.
+     */
+    private static final String ERROR_MSG_DEFAULT_FUSION_LEG = DEFAULT_FUSION_EXPLANATION + ". In fusion mode: %s";
+    /**
+     * A leg of the fan-out failed at a retryable or server status — a queue rejection, a breaker trip, an unavailable
+     * shard. Fused mode searches once per sub-query where classic mode searches once, so the fan-out's own cost can be
+     * what pushed the request over, and running it in classic mode is then a real remedy rather than a false promise.
+     */
+    private static final String ERROR_MSG_DEFAULT_FUSION_FAN_OUT_COST = DEFAULT_FUSION_EXPLANATION
+        + ". Fusion mode searches once per sub-query where classic mode searches once, so this can be the fan-out's own "
+        + "cost; attach a search pipeline with one of these processors to run it in classic mode. In fusion mode: %s";
+    private static final String ERROR_MSG_DEFAULT_FUSION_TURNED_OFF =
+        "fusion mode was turned off on this cluster ([%s] is false) while this request was in flight; retry it";
+    private static final String ERROR_MSG_DEFAULT_FUSION_OLD_NODE =
+        "a node older than [%s] joined the cluster while this request was in flight; retry it";
 
     public HybridQueryBuilder(StreamInput in) throws IOException {
         super(in);
@@ -682,7 +729,16 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         // Resolver (fused) mode self-erases at the coordinator into a standard query (see doRewriteFused). Classic mode
         // keeps the existing per-sub-query rewrite below.
         if (Objects.nonNull(fusion)) {
-            return doRewriteFused(queryShardContext);
+            if (Objects.isNull(submittedSource)) {
+                return doRewriteFused(queryShardContext);
+            }
+            // A classic hybrid running with the default fusion: a refusal speaks of fused mode, which the request never asked
+            // for, so it says why fused mode ran and how to run the query in classic mode instead.
+            try {
+                return doRewriteFused(queryShardContext);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException(defaultFusionMessage(ERROR_MSG_DEFAULT_FUSION, e.getMessage()), e);
+            }
         }
         // Ahead of rewriting the sub-queries: a fused hybrid among them would register its leg fan-out in its own rewrite,
         // and then self-erase into a standard query that the nested-hybrid check on the shard does not recognize.
@@ -707,8 +763,9 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     /**
      * Every per-query option a copy of this builder carries, in one place, so that the next one is added here and cannot be
      * missed at one of the copy sites — the silent-drop class of bug a request-level option has to guard against. The
-     * copies: the classic rebuild in {@link #doRewrite}, the fused marker in {@link #doRewriteFused}, and
-     * {@link #withResolvedFusionSpec}. The sub-queries and the never-serialized round-1 state are each site's own business.
+     * copies: the classic rebuild in {@link #doRewrite}, the fused marker in {@link #doRewriteFused},
+     * {@link #withResolvedFusionSpec}, and {@link #withDefaultFusion}. The sub-queries and the never-serialized round-1 state
+     * are each site's own business.
      */
     private void copyRequestOptionsTo(final HybridQueryBuilder target) {
         target.queryName(queryName);
@@ -843,9 +900,9 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         throw new IllegalArgumentException(
             String.format(
                 Locale.ROOT,
-                "[%s] query [%s] requires a normalization or score-ranker processor: the resolved search pipeline (from "
-                    + "?search_pipeline= or index.search.default_pipeline) has none, so nothing would read the weights. "
-                    + "Attach one, or add [%s] to fuse without a pipeline",
+                "[%s] query [%s] requires a normalization or score-ranker processor: the resolved search pipeline (named "
+                    + "with search_pipeline, defined inline, or the index default, which a request that names no index never "
+                    + "runs) has none, so nothing would read the weights. Attach one, or add [%s] to fuse without a pipeline",
                 NAME,
                 WEIGHTS_FIELD.getPreferredName(),
                 FUSION_FIELD.getPreferredName()
@@ -878,6 +935,13 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         if (MatchSetRewriteContext.isMatchSetOnly(queryRewriteContext)) {
             return matchSetQuery();
         }
+        // Being prepared as a leg of an enclosing fused query (FusedLegResolver brings the legs to their fixpoints ahead of
+        // the fan-out): stay as written. This hybrid runs as its own leg sub-search's request query, where its own rewrite
+        // resolves its legs and fans them out; taking the preparation for a request of its own would fan out here instead
+        // and self-erase before the enclosing fan-out fired. See LegPreparationRewriteContext.
+        if (LegPreparationRewriteContext.isPreparingLegs(queryRewriteContext)) {
+            return this;
+        }
         // Round 2: the async self-erase already produced the standard query — swap to it (or stay put until it lands).
         if (Objects.nonNull(fusedSupplier)) {
             QueryBuilder fused = fusedSupplier.get();
@@ -895,6 +959,20 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         QueryCoordinatorContext coordinatorContext = queryRewriteContext.convertToCoordinatorContext();
         if (Objects.isNull(coordinatorContext)) {
             return this;
+        }
+        // DefaultFusion decided before core resolved the search pipeline. A default-fusion copy that has lost fused mode since
+        // then says so, rather than pointing at a [fusion] block the request never had.
+        if (Objects.nonNull(submittedSource)) {
+            if (fusedModeEnabled() == false) {
+                throw new IllegalArgumentException(
+                    String.format(Locale.ROOT, ERROR_MSG_DEFAULT_FUSION_TURNED_OFF, HYBRID_FUSION_ENABLED.getKey())
+                );
+            }
+            if (clusterSupportsFusedMode() == false) {
+                throw new IllegalArgumentException(
+                    String.format(Locale.ROOT, ERROR_MSG_DEFAULT_FUSION_OLD_NODE, MINIMAL_SUPPORTED_VERSION_FUSED_MODE_IN_HYBRID_QUERY)
+                );
+            }
         }
         // The operator's own switch ahead of the cluster's capability: on a cluster that is both lagging and switched off,
         // the version refusal would send them to upgrade nodes for a feature they never turned on.
@@ -1012,18 +1090,25 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         //
         // Reached exactly once per fused request: every earlier return in this method is taken before it -- a nested hybrid
         // rewritten as an enclosing query's match set, the round-2 re-entry guard, a non-SearchRequest rewrite
-        // (_explain, _validate/query), and every refusal above. It therefore counts requests that reached the fan-out,
-        // which is why these series are a lower bound on HYBRID_QUERY_FUSION_REQUESTS and never equal to it: that one is
-        // counted at parse time and includes everything refused in between.
+        // (_explain, _validate/query), and every refusal above. It therefore counts requests that reached the fan-out, with
+        // a fusion block or with the default fusion (DefaultFusion). HYBRID_QUERY_FUSION_REQUESTS is counted at parse time
+        // from bodies that carry a fusion block, so neither bounds the other: it includes requests refused in between, and
+        // these series include classic hybrids that ran with the default fusion.
         updateFusionTechniqueStats(fusionSpec);
 
-        // The Tail keeps the original legs (it is rewritten against the user's request, which still carries the
-        // pipeline), but the fanned-out legs run with the pipeline disabled — so hand the resolved config down. The BASE
-        // config, not the one carrying this query's request weights: a nested fused leg has its own number of sub-queries,
-        // so this query's weights are either the wrong count for it (a 400 in the leg's own rewrite) or, worse, the right
-        // count and the wrong values. Weights are per hybrid; a nested leg states its own, the same way it keeps its own
-        // pagination_depth.
-        List<QueryBuilder> fanOutLegs = projectResolvedConfigOntoLegs(legs, baseFusionSpec);
+        // The legs are resolved to their coordinator fixpoints inside the fan-out action below (FusedLegResolver), and the
+        // fan-out, the Tail and the count round all read the RESOLVED legs — so a `neural` leg's inference, like anything
+        // else a leg does asynchronously on the coordinator, happens once per request rather than once in the leg sub-search
+        // and again when the Tail that carries the leg verbatim is rewritten. What is decided here, before the resolution,
+        // reads the legs as written: the fast-path verdict below looks at names and inner_hits, both of which a rewrite
+        // carries over to the resolved builder (AbstractQueryBuilder#rewrite inherits _name and boost).
+        //
+        // The nested fused legs among them still need the resolved config handed down: the fanned-out legs run with the
+        // pipeline disabled, while the Tail is rewritten against the user's request, which still carries the pipeline. The
+        // BASE config, not the one carrying this query's request weights: a nested fused leg has its own number of
+        // sub-queries, so this query's weights are either the wrong count for it (a 400 in the leg's own rewrite) or, worse,
+        // the right count and the wrong values. Weights are per hybrid; a nested leg states its own, the same way it keeps
+        // its own pagination_depth. Projected onto the resolved legs, inside the action.
 
         // Last, and the only write-back to the request source: rescore is never propagated to a leg, so it runs on the shard
         // against the query this self-erases into — where the Tail's non-scoring matches are rescore candidates too, and a
@@ -1134,175 +1219,188 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         FusedCoordinatorTimings timings = new FusedCoordinatorTimings().windowSize(window)
             .normalizationTechnique(fusionSpec.normalizationTechnique())
             .combinationTechnique(fusionSpec.combinationTechnique())
-            .fastPath(fastPath);
+            .fastPath(fastPath)
+            .defaultFusion(Objects.nonNull(submittedSource));
         // Always constructed, for the same reason, but filled only when the legs actually explained — an unexplained
         // request's legs return no explanations, so this stays empty and is discarded.
         FusedDocExplanations explanations = new FusedDocExplanations();
 
         SetOnce<QueryBuilder> fused = new SetOnce<>();
-        queryRewriteContext.registerAsyncAction((client, listener) -> {
-            // Built before the clock starts, and timed separately: registerAsyncAction defers this whole lambda, so a start
-            // taken outside it would fold core's own rewrite-loop scheduling into the fan-out wait.
-            long fanOutBuildStart = System.nanoTime();
-            MultiSearchRequest legSearches = HybridFusionOrchestrator.buildLegMultiSearch(candidateScope, fanOutLegs, window);
-            timings.fanOutBuildNanos(System.nanoTime() - fanOutBuildStart);
-            long fanOutStart = System.nanoTime();
-            client.multiSearch(legSearches, ActionListener.wrap(multiSearchResponse -> {
-                timings.fanOutWaitNanos(System.nanoTime() - fanOutStart);
-                // Fusion, given whatever the union count came to: the counted union when a lazy count-only round ran,
-                // else null. Everything after the legs lives here so that the count round — which is conditional, and
-                // whose answer fusion needs — can be awaited in between without the fusion being written twice.
-                CheckedConsumer<TotalHits, Exception> fuseAndFinish = countedUnion -> {
-                    // `this` goes onto the substitute as the query it replaced: core overwrites the request's source with
-                    // the rewritten query, so without it a response processor reading source().query() sees only the fused
-                    // window. Read in the response phase alone — see HybridFusionQueryBuilder#originalQuery().
-                    HybridFusionOrchestrator.FusedResult result = HybridFusionOrchestrator.buildFusedResult(
-                        searchRequest.source(),
-                        multiSearchResponse,
-                        legs,
-                        fusionSpec,
-                        window,
-                        timings,
-                        explanations,
-                        this,
-                        totalHitsConsumerForThisQuery,
-                        fastPathArmed,
-                        countedUnion
-                    );
-                    QueryBuilder fusedQuery = result.substitute();
-                    // The assembled page (or null: round 2 runs and its hits stand) goes to the filter's wrapper, which
-                    // swaps it in before anything else annotates the response's hits.
-                    if (Objects.nonNull(fusedHitsConsumer)) {
-                        fusedHitsConsumer.accept(result.assembledHits());
-                    }
-                    // Only round 2 can fill a page with Tail-only documents. An assembled page holds the ranked window
-                    // alone, and with nothing ranked round 2 is a match_none that returns no hits.
-                    if (Objects.nonNull(rankedPageConsumerForThisQuery) && fusedQuery instanceof HybridFusionQueryBuilder) {
-                        HybridFusionQueryBuilder rankedWindow = (HybridFusionQueryBuilder) fusedQuery;
-                        rankedPageConsumerForThisQuery.accept(rankedWindow.rankedIndices(), rankedWindow.rankedIds());
-                    }
-                    // Hand the now-known window to the placeholders installed above. Mutates nothing the request holds:
-                    // the placeholders are already in it, and core rewrites them into the window on its next pass.
-                    if (Objects.nonNull(rescoreScope)) {
-                        rescoreScope.resolve(fusedQuery);
-                    }
-                    fused.set(fusedQuery);
-                    // After the fused query is built, so the phases it measures are all closed. A leg failure throws above
-                    // and fails the request, so a published entry always describes a completed fusion.
-                    if (Objects.nonNull(fusionTimingConsumer)) {
-                        fusionTimingConsumer.accept(timings);
-                    }
-                    // Likewise published only once the window is final: what is described has to be what round 2 will rank.
-                    if (Objects.nonNull(fusedExplanationConsumer)) {
-                        fusedExplanationConsumer.accept(explanations);
-                    }
-                    listener.onResponse(null);
-                };
-                SearchRequest countRequest;
-                try {
-                    collectLegProfiles(multiSearchResponse);
-                    collectLegTimings(multiSearchResponse, timings);
-                    // Reported here rather than after the fusion, because this one does not describe the fusion: it says the
-                    // candidate set fusion was given is short, which is already settled and stays true however the fusion
-                    // goes. Publishing it before fusion runs also means it is on the record for a response only fusion's own
-                    // failure could prevent, and such a request fails outright.
-                    if (Objects.nonNull(legTimeoutConsumer)) {
-                        legTimeoutConsumer.accept(timings.anyLegTimedOut());
-                    }
-                    // The lazy union count: one size:0 round over the legs' disjunction, issued only for the shapes
-                    // HybridFusionOrchestrator#unionCountRequest accepts — every leg back exact and below the threshold,
-                    // the requested page inside what the legs ranked, and a count the window cannot supply.
-                    // Issued for an ARMED request only, which is what fastPathArmed gates. Armed, settling the total is
-                    // what lets round 2 be dropped outright, so one extra round buys a whole round back. Un-armed, round 2
-                    // runs whatever happens, so the count is a THIRD round doing work its Tail would have done inside
-                    // round 2 — and measured on WANDS with two lexical legs and `sort: [{_score: desc}]` (count-eligible,
-                    // fast-path-refused), keeping the Tail wins or ties: +5 ms cold to issue the count against +3 ms to
-                    // keep the Tail, level warm, identical hits.total, flat classic control. The count IS fully
-                    // request-cacheable, but a cache hit still costs the round trip, so caching brings it level rather
-                    // than ahead.
-                    // Beyond that gate leg shape is still not a filter: a lexical leg and an ANN leg that filled its
-                    // window are both re-executed by the Tail this replaces, so counting them costs no extra graph walk.
-                    // The one remaining per-leg refusal is a short `neural` leg, because re-executing it re-runs model
-                    // inference rather than a local graph walk — see that method for why.
-                    SearchRequest unionCountSearch = HybridFusionOrchestrator.unionCountRequest(
+        // What happens once every leg has answered: fusion over the legs' RESOLVED forms and their responses, the optional
+        // count round, and round 2's query. A local rather than the async action itself so that the action below can resolve
+        // and run the legs first (FusedLegResolver) and hand what came back here; the body is the fan-out's continuation as
+        // it has always been, reading the resolved legs wherever it used to read the legs as written, except for whether the
+        // Tail may materialize a leg, which is still read off the leg as written. The legs' responses arrive in the
+        // MultiSearchResponse shape the fan-out always produced, in leg order.
+        LegsRunConsumer onLegsRun = (resolvedLegs, multiSearchResponse, client, listener) -> {
+            // Fusion, given whatever the union count came to: the counted union when a lazy count-only round ran,
+            // else null. Everything after the legs lives here so that the count round — which is conditional, and
+            // whose answer fusion needs — can be awaited in between without the fusion being written twice.
+            CheckedConsumer<TotalHits, Exception> fuseAndFinish = countedUnion -> {
+                // `this` goes onto the substitute as the query it replaced: core overwrites the request's source with
+                // the rewritten query, so without it a response processor reading source().query() sees only the fused
+                // window. Read in the response phase alone — see HybridFusionQueryBuilder#originalQuery().
+                HybridFusionOrchestrator.FusedResult result = HybridFusionOrchestrator.buildFusedResult(
+                    searchRequest.source(),
+                    multiSearchResponse,
+                    legs,
+                    resolvedLegs,
+                    fusionSpec,
+                    window,
+                    timings,
+                    explanations,
+                    this,
+                    totalHitsConsumerForThisQuery,
+                    fastPathArmed,
+                    countedUnion
+                );
+                QueryBuilder fusedQuery = result.substitute();
+                // The assembled page (or null: round 2 runs and its hits stand) goes to the filter's wrapper, which
+                // swaps it in before anything else annotates the response's hits.
+                if (Objects.nonNull(fusedHitsConsumer)) {
+                    fusedHitsConsumer.accept(result.assembledHits());
+                }
+                // Only round 2 can fill a page with Tail-only documents. An assembled page holds the ranked window
+                // alone, and with nothing ranked round 2 is a match_none that returns no hits.
+                if (Objects.nonNull(rankedPageConsumerForThisQuery) && fusedQuery instanceof HybridFusionQueryBuilder) {
+                    HybridFusionQueryBuilder rankedWindow = (HybridFusionQueryBuilder) fusedQuery;
+                    rankedPageConsumerForThisQuery.accept(rankedWindow.rankedIndices(), rankedWindow.rankedIds());
+                }
+                // Hand the now-known window to the placeholders installed above. Mutates nothing the request holds:
+                // the placeholders are already in it, and core rewrites them into the window on its next pass.
+                if (Objects.nonNull(rescoreScope)) {
+                    rescoreScope.resolve(fusedQuery);
+                }
+                fused.set(fusedQuery);
+                // After the fused query is built, so the phases it measures are all closed. A leg failure throws above
+                // and fails the request, so a published entry always describes a completed fusion.
+                if (Objects.nonNull(fusionTimingConsumer)) {
+                    fusionTimingConsumer.accept(timings);
+                }
+                // Likewise published only once the window is final: what is described has to be what round 2 will rank.
+                if (Objects.nonNull(fusedExplanationConsumer)) {
+                    fusedExplanationConsumer.accept(explanations);
+                }
+                listener.onResponse(null);
+            };
+            SearchRequest countRequest;
+            try {
+                collectLegProfiles(multiSearchResponse);
+                collectLegTimings(multiSearchResponse, timings);
+                // Reported here rather than after the fusion, because this one does not describe the fusion: it says the
+                // candidate set fusion was given is short, which is already settled and stays true however the fusion
+                // goes. Publishing it before fusion runs also means it is on the record for a response only fusion's own
+                // failure could prevent, and such a request fails outright.
+                if (Objects.nonNull(legTimeoutConsumer)) {
+                    legTimeoutConsumer.accept(timings.anyLegTimedOut());
+                }
+                // The lazy union count: one size:0 round over the legs' disjunction, issued only for the shapes
+                // HybridFusionOrchestrator#unionCountRequest accepts — every leg back exact and below the threshold,
+                // the requested page inside what the legs ranked, and a count the window cannot supply.
+                // Issued for an ARMED request only, which is what fastPathArmed gates. Armed, settling the total is
+                // what lets round 2 be dropped outright, so one extra round buys a whole round back. Un-armed, round 2
+                // runs whatever happens, so the count is a THIRD round doing work its Tail would have done inside
+                // round 2 — and measured on WANDS with two lexical legs and `sort: [{_score: desc}]` (count-eligible,
+                // fast-path-refused), keeping the Tail wins or ties: +5 ms cold to issue the count against +3 ms to
+                // keep the Tail, level warm, identical hits.total, flat classic control. The count IS fully
+                // request-cacheable, but a cache hit still costs the round trip, so caching brings it level rather
+                // than ahead.
+                // Beyond that gate leg shape is still not a filter: a lexical leg and an ANN leg that filled its
+                // window are both re-executed by the Tail this replaces, so counting them costs no extra graph walk.
+                // The per-leg refusals for cost are a short `neural` leg that still carries its inference (a leg
+                // resolved here, a `neural_knn` with its vector, does not) and a leg that holds a fused hybrid, whose
+                // fan-out the count's own search would run again — see that method for why.
+                SearchRequest unionCountSearch = HybridFusionOrchestrator.unionCountRequest(
+                    candidateScope,
+                    searchRequest.source(),
+                    resolvedLegs,
+                    multiSearchResponse.getResponses(),
+                    window,
+                    fastPathArmed
+                );
+                if (Objects.isNull(unionCountSearch)) {
+                    recordWhetherTheTwinWouldHaveCounted(
+                        searchRequest,
                         candidateScope,
-                        searchRequest.source(),
-                        legs,
-                        multiSearchResponse.getResponses(),
+                        resolvedLegs,
+                        multiSearchResponse,
                         window,
-                        fastPathArmed
+                        fastPath
                     );
-                    if (Objects.isNull(unionCountSearch)) {
-                        recordWhetherTheTwinWouldHaveCounted(searchRequest, candidateScope, legs, multiSearchResponse, window, fastPath);
-                        fuseAndFinish.accept(null);
-                        return;
-                    }
-                    countRequest = unionCountSearch;
-                } catch (Exception e) {
-                    listener.onFailure(e);
+                    fuseAndFinish.accept(null);
                     return;
                 }
-                // Issued OUTSIDE the try above on purpose: that catch fails the request, and a throw from dispatching the
-                // count must not fail a request whose legs all succeeded — the count is an optimization, and the fallback a
-                // few lines down is to let round 2 count instead. Core routes this to onFailure in practice; this makes the
-                // contract hold even if it did not.
-                long unionCountStart = System.nanoTime();
-                try {
-                    client.search(countRequest, ActionListener.wrap(countResponse -> {
-                        timings.unionCountWaitNanos(System.nanoTime() - unionCountStart);
-                        try {
-                            // A count is only usable if it saw every shard and finished: a partial or truncated count
-                            // understates the union, and reporting an understated total is worse than keeping round 2,
-                            // which counts it itself. Null hands the request back to the Tail unchanged. The same
-                            // predicate is applied to the legs' own counts — see HybridFusionOrchestrator#answeredCompletely.
-                            boolean complete = HybridFusionOrchestrator.answeredCompletely(countResponse);
-                            fuseAndFinish.accept(complete ? countResponse.getHits().getTotalHits() : null);
-                        } catch (Exception e) {
-                            listener.onFailure(e);
-                        }
-                        // The count is an optimization, not a result the response needs: round 2 derives the same total
-                        // from its own Tail. So a failed count falls back to round 2 rather than failing a request whose
-                        // legs all succeeded — the response is the pre-L9 one, which is correct by construction.
-                    }, countFailure -> {
-                        timings.unionCountWaitNanos(System.nanoTime() - unionCountStart);
-                        log.debug("fused hybrid union count failed; keeping round 2 for totals", countFailure);
-                        try {
-                            fuseAndFinish.accept(null);
-                        } catch (Exception e) {
-                            listener.onFailure(e);
-                        }
-                    }));
-                } catch (Exception dispatchFailure) {
-                    // Closed here too, so the span measures the attempt rather than reading as "no count was tried". A
-                    // synchronous dispatch throw is near-instant, so the value is small but not absent — which is the
-                    // difference a profile reader needs from a request where the gate refused and no round was issued.
+                countRequest = unionCountSearch;
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return;
+            }
+            // Issued OUTSIDE the try above on purpose: that catch fails the request, and a throw from dispatching the
+            // count must not fail a request whose legs all succeeded — the count is an optimization, and the fallback a
+            // few lines down is to let round 2 count instead. Core routes this to onFailure in practice; this makes the
+            // contract hold even if it did not.
+            long unionCountStart = System.nanoTime();
+            try {
+                client.search(countRequest, ActionListener.wrap(countResponse -> {
                     timings.unionCountWaitNanos(System.nanoTime() - unionCountStart);
-                    log.debug("fused hybrid union count could not be dispatched; keeping round 2 for totals", dispatchFailure);
+                    try {
+                        // A count is only usable if it saw every shard and finished: a partial or truncated count
+                        // understates the union, and reporting an understated total is worse than keeping round 2,
+                        // which counts it itself. Null hands the request back to the Tail unchanged. The same
+                        // predicate is applied to the legs' own counts — see HybridFusionOrchestrator#answeredCompletely.
+                        boolean complete = HybridFusionOrchestrator.answeredCompletely(countResponse);
+                        fuseAndFinish.accept(complete ? countResponse.getHits().getTotalHits() : null);
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                    }
+                    // The count is an optimization, not a result the response needs: round 2 derives the same total
+                    // from its own Tail. So a failed count falls back to round 2 rather than failing a request whose
+                    // legs all succeeded — the response is the pre-L9 one, which is correct by construction.
+                }, countFailure -> {
+                    timings.unionCountWaitNanos(System.nanoTime() - unionCountStart);
+                    log.debug("fused hybrid union count failed; keeping round 2 for totals", countFailure);
                     try {
                         fuseAndFinish.accept(null);
                     } catch (Exception e) {
                         listener.onFailure(e);
                     }
+                }));
+            } catch (Exception dispatchFailure) {
+                // Closed here too, so the span measures the attempt rather than reading as "no count was tried". A
+                // synchronous dispatch throw is near-instant, so the value is small but not absent — which is the
+                // difference a profile reader needs from a request where the gate refused and no round was issued.
+                timings.unionCountWaitNanos(System.nanoTime() - unionCountStart);
+                log.debug("fused hybrid union count could not be dispatched; keeping round 2 for totals", dispatchFailure);
+                try {
+                    fuseAndFinish.accept(null);
+                } catch (Exception e) {
+                    listener.onFailure(e);
                 }
-                // Whole-MultiSearch transport failure (cancellation, rejection, coordinator error) — not a per-leg
-                // Item failure. Frame it as the user's hybrid/fused query rather than surfacing a bare multiSearch
-                // error, but keep the underlying status: a cancellation, a rejection and a coordinator bug are three
-                // different answers, and IllegalStateException collapses all of them to 500.
-            },
-                e -> listener.onFailure(
-                    new OpenSearchStatusException(
-                        String.format(
-                            Locale.ROOT,
-                            "[%s] query [%s] failed to execute fused-mode sub-queries: %s",
-                            NAME,
-                            FUSION_FIELD.getPreferredName(),
-                            e.getMessage()
-                        ),
-                        ExceptionsHelper.status(e),
-                        e
-                    )
-                )
-            ));
+            }
+        };
+        final boolean defaultFusion = Objects.nonNull(submittedSource);
+        queryRewriteContext.registerAsyncAction((client, asyncActionListener) -> {
+            // A classic hybrid running with the default fusion fails the way doRewrite reports its refusals: saying why fused
+            // mode ran, at the failure's own status.
+            final ActionListener<?> listener = defaultFusion ? explainingDefaultFusion(asyncActionListener) : asyncActionListener;
+            // Each leg to the fixpoint its own coordinator rewrite would reach — a `neural` leg's vector resolved, a
+            // `neural_sparse` leg's tokens, a `terms` lookup fetched — and run the moment it is resolved, so a lexical leg
+            // runs while a `neural` sibling is still inferring, exactly as the legs overlapped when each resolved inside its
+            // own sub-search. Holding the RESOLVED builders is what lets the Tail and the count round reuse them instead of
+            // the user's originals, and so what makes a leg's inference happen once per request (see FusedLegResolver for
+            // the full account, and for the three fan-out spans it closes on `timings`). A leg's failure — to resolve or to
+            // run — is its item's failure in the responses, which groupLegHits reports with the leg's own status; only the
+            // machinery's own failure reaches the listener directly.
+            FusedLegResolver.resolveAndRun(
+                legs,
+                queryRewriteContext,
+                client,
+                candidateScope,
+                window,
+                leg -> projectResolvedConfigOntoLeg(leg, baseFusionSpec),
+                timings,
+                ActionListener.wrap(run -> onLegsRun.apply(run.resolvedLegs(), run.responses(), client, listener), listener::onFailure)
+            );
         });
 
         HybridQueryBuilder marker = new HybridQueryBuilder();
@@ -1364,8 +1462,8 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * <p>Answered by putting the same question to the same gate with {@code fastPathArmed = true} and discarding the
      * request it builds, which costs no round and cannot infer:
      * {@code HybridFusionOrchestrator#unionCountRequest} only builds — its one return is
-     * {@code CandidateScope#newUnionCountRequest}, which constructs and mutates no scope state — and a {@code neural}
-     * leg's second model call happens at rewrite, which only dispatching the request would reach. So this cannot cost the
+     * {@code CandidateScope#newUnionCountRequest}, which constructs and mutates no scope state — and whatever a leg
+     * would still resolve happens at rewrite, which only dispatching the request would reach. So this cannot cost the
      * inference that the per-leg refusal for a short {@code neural} leg exists to avoid.
      *
      * <p>Asked only where the answer can be read. That is the presence of {@code fusionTimingConsumer} — the channel this
@@ -1415,7 +1513,10 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * {@code bool{ should: [Top...], filter: Tail }} with no {@code minimum_should_match}, so its matches are its Tail's —
      * and the Tail is {@code bool{should: legs}}, the union of the legs. The scores differ (this loses them entirely), which
      * is exactly why this form is only ever used where scores are not read: inside the enclosing query's Tail
-     * {@code filter}. A doc that this bool matches while the real fused query would not (or the reverse) does not exist.
+     * {@code filter}. A doc that this bool matches while the real fused query would not (or the reverse) does not exist,
+     * with one exception: a radial k-NN leg handed over here is rewritten under the enclosing request and takes that
+     * request's size, while the fused query's own resolution sizes it at this hybrid's window ({@link FusedLegResolver});
+     * where k-NN reads that size, the two match sets can differ.
      *
      * <p>The legs are handed over as-is rather than rewritten here — the caller's rewrite loop keeps going. The one
      * exception is a leg that is itself a fused hybrid: it contributes <i>its</i> match set in this same pass, rather than
@@ -1460,11 +1561,7 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * decided not to apply classic hybrid's own workarounds to this request.
      */
     private static void requireFusedModeIsEnabled() {
-        ClusterService clusterService = NeuralSearchClusterUtil.instance().getClusterService();
-        boolean enabled = Objects.isNull(clusterService) || Objects.isNull(clusterService.getClusterSettings())
-            ? HYBRID_FUSION_ENABLED.getDefault(Settings.EMPTY)
-            : clusterService.getClusterSettings().get(HYBRID_FUSION_ENABLED);
-        if (enabled) {
+        if (fusedModeEnabled()) {
             return;
         }
         throw new IllegalArgumentException(
@@ -1478,6 +1575,94 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
                 FUSION_FIELD.getPreferredName()
             )
         );
+    }
+
+    /**
+     * {@link NeuralSearchSettings#HYBRID_FUSION_ENABLED}, read live off the cluster settings; the setting's own default when
+     * there are none to read. Shared by {@link #requireFusedModeIsEnabled} and {@link DefaultFusion}, so the two cannot
+     * disagree about whether fused mode is on.
+     */
+    static boolean fusedModeEnabled() {
+        ClusterService clusterService = NeuralSearchClusterUtil.instance().getClusterService();
+        return Objects.isNull(clusterService) || Objects.isNull(clusterService.getClusterSettings())
+            ? HYBRID_FUSION_ENABLED.getDefault(Settings.EMPTY)
+            : clusterService.getClusterSettings().get(HYBRID_FUSION_ENABLED);
+    }
+
+    /**
+     * Whether every node can run round 2: all on {@code MINIMAL_SUPPORTED_VERSION_FUSED_MODE_IN_HYBRID_QUERY} or later. The
+     * predicate behind {@link #requireClusterSupportsFusedMode}, for {@link DefaultFusion}; needs the cluster service.
+     */
+    static boolean clusterSupportsFusedMode() {
+        return isVersionOnOrAfterMinReqVersionForFusedModeInHybridQuery(NeuralSearchClusterUtil.instance().getClusterMinVersion());
+    }
+
+    /**
+     * A fused-mode message, re-stated as one about a classic hybrid that runs with the default fusion.
+     *
+     * @param template {@link #ERROR_MSG_DEFAULT_FUSION} for a refusal classic mode would have served,
+     *                 {@link #ERROR_MSG_DEFAULT_FUSION_FAN_OUT_COST} for a fan-out failure classic mode may avoid,
+     *                 {@link #ERROR_MSG_DEFAULT_FUSION_LEG} for one it would have hit as well
+     */
+    private static String defaultFusionMessage(final String template, final String message) {
+        return String.format(
+            Locale.ROOT,
+            template,
+            NAME,
+            FUSION_FIELD.getPreferredName(),
+            NormalizationProcessor.TYPE,
+            RRFProcessor.TYPE,
+            message
+        );
+    }
+
+    /**
+     * The async fan-out's listener for a classic hybrid that runs with the default fusion.
+     *
+     * <p>Re-states fused mode's own account of the fan-out, and only that: a leg's failure, which
+     * {@link HybridFusionOrchestrator} raises as an {@link OpenSearchStatusException} carrying the leg's own status. It is
+     * the only failure here that speaks of fused mode to a request that never wrote {@code fusion}, so it is the only one
+     * that has to say why fused mode ran. Which remedy the message carries follows that status: a leg rejected, a breaker
+     * tripped or a shard unavailable can be the fan-out's own cost and classic mode is then a real cure, while a leg the
+     * shards refuse outright would fail in classic mode too.
+     *
+     * <p>A failure fused mode did not author — an internal invariant, such as the orchestrator's own leg-count or
+     * {@code _index} guard — is handed back exactly as it came, keeping its own type, status and message rather than being
+     * dressed up as something a search pipeline would fix.
+     *
+     * <p>What this deliberately does not change: a leg's rejection, breaker trip or cancellation still reaches the client
+     * as {@code status_exception}, because the orchestrator flattens it to one before this listener sees it, and it does
+     * that for an explicit {@code fusion} block too. Carrying the leg's own {@code error.type} to the top level is a
+     * change to that behavior for every fused request, not something to decide here.
+     */
+    static <T> ActionListener<T> explainingDefaultFusion(final ActionListener<T> listener) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(final T response) {
+                listener.onResponse(response);
+            }
+
+            @Override
+            public void onFailure(final Exception e) {
+                if (e instanceof OpenSearchStatusException == false) {
+                    listener.onFailure(e);
+                    return;
+                }
+                RestStatus status = ExceptionsHelper.status(e);
+                boolean mayBeTheFanOutsOwnCost = status == RestStatus.TOO_MANY_REQUESTS || status.getStatus() >= 500;
+                // No format arguments: LoggerMessageFormat returns the message verbatim, so a {} inside it stays as it is.
+                listener.onFailure(
+                    new OpenSearchStatusException(
+                        defaultFusionMessage(
+                            mayBeTheFanOutsOwnCost ? ERROR_MSG_DEFAULT_FUSION_FAN_OUT_COST : ERROR_MSG_DEFAULT_FUSION_LEG,
+                            e.getMessage()
+                        ),
+                        status,
+                        e
+                    )
+                );
+            }
+        };
     }
 
     /**
@@ -1557,6 +1742,11 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * than conservative — the shapes given up are the ones whose fan-out cannot be bounded, and each has the same body
      * written without that carrier as its remedy.
      *
+     * <p>A {@code wrapper} or {@code template} in a fused hybrid's leg is parsed on this coordinator before the leg
+     * sub-search runs ({@link FusedLegResolver}), which would put the hybrid it holds in that sub-search's own query, where
+     * this walk finds it. The resolver refuses a leg that declares more leg sub-searches resolved than as written, with this
+     * method's message ({@link #notPartOfRequestQueryMessage}).
+     *
      * <p>Inside the request's {@code query} this stays looser than what classic mode enforces shard-side
      * ({@code hybrid query must be a top level query and cannot be wrapped into other queries} —
      * {@code org.opensearch.neuralsearch.util.HybridQueryUtil}, which admits only the top level and the first clause of a
@@ -1568,22 +1758,28 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         if (Objects.nonNull(searchRequest.source()) && isReachableFrom(searchRequest.source().query())) {
             return;
         }
-        throw new IllegalArgumentException(
-            String.format(
-                Locale.ROOT,
-                "[%s] query [%s] must be part of the request's [query] and reachable within it, so that the leg "
-                    + "sub-searches it fans out can be counted. It is not: either it is in another position of the body "
-                    + "— [post_filter], an aggregation filter, a sort, [rescore] or a highlight query, none of which is "
-                    + "counted — in which case use a [bool] query with the same clauses as [should] there instead, which "
-                    + "matches what this [%s] matches but scores that disjunction rather than a fused combination; or it "
-                    + "is inside a query that carries its inner query without exposing it ([wrapper] carries it as bytes, "
-                    + "[template] as a map it parses in a later rewrite round), in which case write the [%s] directly "
-                    + "rather than through that query",
-                NAME,
-                FUSION_FIELD.getPreferredName(),
-                NAME,
-                NAME
-            )
+        throw new IllegalArgumentException(notPartOfRequestQueryMessage());
+    }
+
+    /**
+     * The message {@link #requireFusedQueryIsPartOfRequestQuery} refuses with. Package-private for {@link FusedLegResolver},
+     * which refuses with it a leg whose resolution brought out a fused hybrid.
+     */
+    static String notPartOfRequestQueryMessage() {
+        return String.format(
+            Locale.ROOT,
+            "[%s] query [%s] must be part of the request's [query] and reachable within it, so that the leg "
+                + "sub-searches it fans out can be counted. It is not: either it is in another position of the body "
+                + "— [post_filter], an aggregation filter, a sort, [rescore] or a highlight query, none of which is "
+                + "counted — in which case use a [bool] query with the same clauses as [should] there instead, which "
+                + "matches what this [%s] matches but scores that disjunction rather than a fused combination; or it "
+                + "is inside a query that carries its inner query without exposing it ([wrapper] carries it as bytes, "
+                + "[template] as a map it parses in a later rewrite round), in which case write the [%s] directly "
+                + "rather than through that query",
+            NAME,
+            FUSION_FIELD.getPreferredName(),
+            NAME,
+            NAME
         );
     }
 
@@ -1645,6 +1841,22 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     }
 
     /**
+     * The filter of a {@code neural_knn} query, or {@code null} when {@code queryBuilder} is not one or has none.
+     *
+     * <p>{@link NeuralKNNQueryBuilder} does not override {@link QueryBuilder#visit}, so a walk sees the builder and nothing
+     * below it, while the {@code neural} query it is rewritten from exposes the same filter as a child. A {@code neural} leg
+     * on a dense vector field runs in that rewritten form ({@link FusedLegResolver}), so a fused hybrid in its filter sits
+     * under a {@code neural_knn} in the leg sub-search. The fused walks read the filter through this and descend into it as
+     * into any other child. Public for {@code HybridQuerySearchRequestFilter}, which is in another package.
+     */
+    public static QueryBuilder neuralKnnFilter(final QueryBuilder queryBuilder) {
+        if (queryBuilder instanceof NeuralKNNQueryBuilder neuralKnnQueryBuilder) {
+            return neuralKnnQueryBuilder.getKnnQueryBuilder().getFilter();
+        }
+        return null;
+    }
+
+    /**
      * Looks for one exact query builder instance in a query tree.
      *
      * <p>The descent is this visitor's own: {@code accept} calls {@link QueryBuilder#visit} on whatever it is handed,
@@ -1652,8 +1864,9 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * not agree on descending. Five recurse — {@code bool}, {@code dis_max}, {@code constant_score}, {@code nested} and
      * {@code function_score} call {@code child.visit(subVisitor)} — while {@code boosting}, {@code script_score} and the
      * {@code span_*} builders hand their inner query to {@code accept} and stop there, and the builders that do not
-     * override {@code visit} expose nothing at all. Trusting them truncates the walk one level below the second group,
-     * which {@link #validateFusedLegSearchBudget} reads as an absence of legs rather than as an unknown: a chain of fused
+     * override {@code visit} expose nothing at all; of those, a {@code neural_knn}'s filter is read through
+     * {@link #neuralKnnFilter}. Trusting them truncates the walk one level below the second group, which
+     * {@link #validateFusedLegSearchBudget} reads as an absence of legs rather than as an unknown: a chain of fused
      * hybrids each written one level under a {@code boosting} counted {@code 2 x width} leg sub-searches at every depth,
      * was admitted on that number, and then served {@code width} per level — because each leg sub-search re-roots
      * this same walk at its own leg, where the next level is the root and trivially reachable. The ceiling held per
@@ -1681,6 +1894,10 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
             }
             found = found || queryBuilder == target;
             queryBuilder.visit(this);
+            QueryBuilder neuralKnnFilter = neuralKnnFilter(queryBuilder);
+            if (Objects.nonNull(neuralKnnFilter)) {
+                accept(neuralKnnFilter);
+            }
         }
 
         @Override
@@ -1709,10 +1926,13 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * out. Nesting is walked through {@link QueryBuilder#visit}, descended by {@link LegSearchCounter} itself so that a
      * builder which exposes a child without recursing into it cannot truncate the count one level below itself. That one
      * number can be read off the request's query alone is what {@link #requireFusedQueryIsPartOfRequestQuery} makes true:
-     * it refuses every fused hybrid this same walk cannot see — in another rewritten position of the body, or inside a
-     * query that carries its inner query without exposing it — so the count is exact rather than a lower bound, and each
-     * leg sub-search's own count of its own leg is a part of it rather than a fresh budget. That leaves total cost linear
-     * in the size of the body the user had to spell out, which is the property this guard exists to keep.
+     * it refuses a fused hybrid this same walk cannot see — in another rewritten position of the body, or inside a query
+     * that carries its inner query without exposing it. A {@code wrapper} or {@code template} in a leg is rewritten into
+     * the query it holds before that leg's sub-search runs ({@link FusedLegResolver}), where a hybrid it held is part of
+     * the sub-search's query; the resolver refuses a leg whose resolved form declares more leg sub-searches than the leg as
+     * written. So what fans out never exceeds the count, and each leg sub-search's own count of its own leg is a part of it
+     * rather than a fresh budget. That leaves total cost linear in the size of the body the user had to spell out, which is
+     * the property this guard exists to keep.
      */
     private static void validateFusedLegSearchBudget(final SearchRequest searchRequest) {
         if (Objects.isNull(searchRequest.source())) {
@@ -1769,9 +1989,10 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     /**
      * Counts the legs of every fused hybrid it is shown. One instance walks the whole tree — it hands itself back as the
      * child visitor and descends into each builder it is handed, so a nested fused hybrid is counted at every depth,
-     * including under a builder that exposes a child without recursing into it. Keyed by identity, so a builder is counted
-     * once however many ways the walk reaches it; a body parsed from a request has a distinct builder per clause, which is
-     * what makes that the same thing as counting what the user wrote.
+     * including under a builder that exposes a child without recursing into it, and in a {@code neural_knn}'s filter
+     * ({@link #neuralKnnFilter}). Keyed by identity, so a builder is counted once however many ways the walk reaches it;
+     * a body parsed from a request has a distinct builder per clause, which is what makes that the same thing as
+     * counting what the user wrote.
      */
     private static final class LegSearchCounter implements QueryBuilderVisitor {
         private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1786,6 +2007,10 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
                 legSearches += ((HybridQueryBuilder) queryBuilder).queries().size();
             }
             queryBuilder.visit(this);
+            QueryBuilder neuralKnnFilter = neuralKnnFilter(queryBuilder);
+            if (Objects.nonNull(neuralKnnFilter)) {
+                accept(neuralKnnFilter);
+            }
         }
 
         @Override
@@ -1824,8 +2049,9 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     /**
      * Finds a hybrid query of the given mode at any depth, descending the way {@link LegSearchCounter} does: it hands
      * itself back as the child visitor and descends into each builder it is handed, keyed by identity. It also reads the
-     * query a {@code wrapper} or {@code template} query holds, without rewriting it. A query that a builder's own
-     * {@code visit} does not hand out, such as the filter of a {@code function_score} function, is not inspected.
+     * query a {@code wrapper} or {@code template} query holds, without rewriting it, and a {@code neural_knn}'s filter
+     * ({@link #neuralKnnFilter}). Any other query that a builder's own {@code visit} does not hand out, such as the filter
+     * of a {@code function_score} function, is not inspected.
      */
     private static final class NestedHybridModeFinder implements QueryBuilderVisitor {
         private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -1853,6 +2079,10 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
                 return;
             }
             queryBuilder.visit(this);
+            QueryBuilder neuralKnnFilter = neuralKnnFilter(queryBuilder);
+            if (Objects.nonNull(neuralKnnFilter)) {
+                accept(neuralKnnFilter);
+            }
         }
 
         @Override
@@ -1982,7 +2212,7 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * Hand the already-resolved fusion config down to any leg that is itself a fused hybrid delegating to the pipeline.
      *
      * <p>Legs are fanned out with {@code pipeline=_none} so that per-leg request/response processors do not run
-     * ({@link HybridFusionOrchestrator#buildLegMultiSearch}); a nested fused hybrid would therefore resolve no config
+     * ({@link CandidateScope#newLegRequest}); a nested fused hybrid would therefore resolve no config
      * from its own leg request and fail with a message blaming a pipeline the user has correctly configured. Projecting
      * the enclosing config is faithful: resolving from the pipeline is exactly what the nested query would have done,
      * and it is the same request and therefore the same pipeline.
@@ -1998,19 +2228,58 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         List<QueryBuilder> projected = null;
         for (int i = 0; i < legs.size(); i++) {
             QueryBuilder leg = legs.get(i);
-            if ((leg instanceof HybridQueryBuilder) == false) {
-                continue;
-            }
-            HybridQueryBuilder nested = (HybridQueryBuilder) leg;
-            if (Objects.isNull(nested.fusion) || hasInlineConfig(nested.fusion)) {
+            QueryBuilder projectedLeg = projectResolvedConfigOntoLeg(leg, resolved);
+            if (projectedLeg == leg) {
                 continue;
             }
             if (Objects.isNull(projected)) {
                 projected = new ArrayList<>(legs);
             }
-            projected.set(i, nested.withResolvedFusionSpec(resolved));
+            projected.set(i, projectedLeg);
         }
         return Objects.isNull(projected) ? legs : projected;
+    }
+
+    /** As {@link #projectResolvedConfigOntoLegs} for one leg: the leg itself unless it is a fused hybrid delegating to the pipeline. */
+    static QueryBuilder projectResolvedConfigOntoLeg(final QueryBuilder leg, final FusionSpec resolved) {
+        if ((leg instanceof HybridQueryBuilder) == false) {
+            return leg;
+        }
+        HybridQueryBuilder nested = (HybridQueryBuilder) leg;
+        if (Objects.isNull(nested.fusion) || hasInlineConfig(nested.fusion)) {
+            return leg;
+        }
+        return nested.withResolvedFusionSpec(resolved);
+    }
+
+    /**
+     * The fan-out's continuation ({@link #doRewriteFused}): fusion and round-2 assembly over the legs' resolved forms and
+     * their responses, with the client the count round may need and core's listener for the async action.
+     */
+    @FunctionalInterface
+    private interface LegsRunConsumer {
+        void apply(List<QueryBuilder> resolvedLegs, MultiSearchResponse responses, Client client, ActionListener<?> listener);
+    }
+
+    /**
+     * For {@link DefaultFusion}: a copy of this classic hybrid that runs in fused mode with the default techniques, exactly as
+     * this query would with {@code fusion: {}}. A copy, because this builder is the caller's and {@code fusion} takes part in
+     * {@link #doEquals}. The sub-query instances are shared, so a filter or a DLS restriction already pushed into them stays.
+     *
+     * @param submitted the request source as the caller submitted it, holding this builder
+     */
+    HybridQueryBuilder withDefaultFusion(final SearchSourceBuilder submitted) {
+        HybridQueryBuilder copy = new HybridQueryBuilder();
+        for (QueryBuilder query : queries) {
+            copy.add(query);
+        }
+        copyRequestOptionsTo(copy);
+        // The request's own query: its coordinator rewrite accepts the options itself, as it does for a parsed fusion block.
+        copy.requestOptionsAccepted = false;
+        // Mutable, like the block the parser builds for "fusion": {}.
+        copy.fusion = new HashMap<>();
+        copy.submittedSource = submitted;
+        return copy;
     }
 
     /**
@@ -2555,14 +2824,17 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * Parse-time usage counters for one hybrid query.
      *
      * <p>{@code HYBRID_QUERY_REQUESTS} is incremented for <b>every</b> hybrid, classic or resolver, so it stays the
-     * all-hybrid total; {@code hasFusion} adds the resolver to its own counter beside it rather than instead of it. That is
-     * what lets one read of {@code query.hybrid.*} answer both "how much hybrid" and "how much of it is the resolver", and
-     * it means a migration from classic to resolver shows up as a rising share and not as a fall in hybrid usage.
+     * all-hybrid total; {@code hasFusion} adds the bodies that wrote a {@code fusion} block to their own counter beside it
+     * rather than instead of it. How much hybrid runs in the resolver, explicitly or with the default fusion
+     * ({@link DefaultFusion}), is read off the per-technique series instead — the sum of the combination series over
+     * {@code HYBRID_QUERY_REQUESTS} — so a migration from classic to resolver shows up as a rising share and not as a fall in
+     * hybrid usage.
      *
      * <p>Counted at parse time, so it counts <i>requests as submitted</i>. A request refused later at rewrite (fused mode
      * disabled, an unsupported technique, cross-cluster) still counts here, and so do {@code _validate/query} and
-     * {@code _explain}, which parse a query without searching. That is pre-existing for the three flags beside it; it is
-     * noted because it puts an upper bound on the per-technique counters, which are counted at rewrite instead.
+     * {@code _explain}, which parse a query without searching. That is pre-existing for the three flags beside it. The
+     * per-technique counters are counted at rewrite instead, and also count classic hybrids that run with the default fusion
+     * ({@link DefaultFusion}), which {@code hasFusion} does not.
      */
     public static void updateQueryStats(boolean hasFilter, boolean hasPagination, boolean hasInnerHits, boolean hasFusion) {
         EventStatsManager.increment(EventStatName.HYBRID_QUERY_REQUESTS);
@@ -2591,9 +2863,10 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      *
      * <p><b>One counter per name admitted by {@link #FUSED_COMBINATION_TECHNIQUES} and by the fused normalization
      * allowlist, and that coupling is the thing to keep.</b> Widening either set without adding a counter here does not
-     * fail anything — the name falls to the {@code default} arm and the request is counted in
-     * {@link EventStatName#HYBRID_QUERY_FUSION_REQUESTS} but in no technique series, so the technique counters quietly stop
-     * summing to the request count. That is exactly what happened when geometric_mean and harmonic_mean were admitted.
+     * fail anything — the name falls to the {@code default} arm and the request is counted in no technique series of that
+     * kind. Every request that reaches the fan-out adds to exactly one normalization series and one combination series, so
+     * the two sums stay equal, and a missing counter shows up as the two sums drifting apart. That is exactly what happened
+     * when geometric_mean and harmonic_mean were admitted.
      *
      * <p>The {@code default} arms are still deliberate: an unrecognized name is not counted rather than counted as
      * something else, so the failure mode of the next widening is a missing series instead of an inflated one.
