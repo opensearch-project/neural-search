@@ -22,6 +22,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
@@ -1250,9 +1251,18 @@ public class NormalizationProcessorWorkflowTests extends OpenSearchTestCase {
                     .get(ExplanationPayload.PayloadType.NORMALIZATION_PROCESSOR);
             Map<Integer, Float> explainedScores = new HashMap<>();
             for (CombinedExplanationDetails details : explanationsPerShard.values().iterator().next()) {
-                explainedScores.put(
-                    details.getCombinationExplanations().getDocId(),
-                    details.getCombinationExplanations().getScoreDetails().get(0).getKey()
+                float combinedScore = details.getCombinationExplanations().getScoreDetails().get(0).getKey();
+                explainedScores.put(details.getCombinationExplanations().getDocId(), combinedScore);
+                // the normalization children are the scores normalizeScores produced, so arithmetic_mean over the two
+                // equal-weight sub-queries (0.0 where a doc did not match) gives back the combined score; explaining
+                // normalization after normalizeScores would show twice-normalized children
+                List<Pair<Float, String>> normalizedScores = details.getNormalizationExplanations().getScoreDetails();
+                assertEquals(name, 2, normalizedScores.size());
+                assertEquals(
+                    name + " normalization explanation of doc " + details.getCombinationExplanations().getDocId(),
+                    combinedScore,
+                    (normalizedScores.get(0).getKey() + normalizedScores.get(1).getKey()) / 2,
+                    1e-6f
                 );
             }
             for (ScoreDoc scoreDoc : actual) {
