@@ -30,4 +30,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Maintenance
 
 ### Refactoring
-
+* [Hybrid Query] Rename the workflow's combination explain step to `explainCombination` and evaluate the sort once ([#2114](https://github.com/opensearch-project/neural-search/pull/2114))
