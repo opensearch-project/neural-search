@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * Fix flaky hybrid collapse collector tests by keeping insertion order when the test index is force-merged ([#2075](https://github.com/opensearch-project/neural-search/issues/2075))
 * Add a multi-segment index writer helper to the hybrid collapse collector tests ([#2095](https://github.com/opensearch-project/neural-search/pull/2095))
 * Hold the hybrid query's fused-mode version gate at the release that shipped it, instead of at the version under development, so the guard test stops failing once the branch version moves ahead ([#2101](https://github.com/opensearch-project/neural-search/pull/2101))
+* Classify `SearchRequest#skipIndexAwareProcessors`, added upstream by [opensearch-project/OpenSearch#23708](https://github.com/opensearch-project/OpenSearch/pull/23708), as not propagated to a fused-mode leg, so the `CandidateScope` guard test stops failing once the 3.11 snapshot carries the new field ([#2116](https://github.com/opensearch-project/neural-search/pull/2116))
 
 ### Documentation
 
