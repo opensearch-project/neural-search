@@ -29,6 +29,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TopFieldDocs;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import static org.mockito.ArgumentMatchers.eq;
@@ -557,5 +558,57 @@ public class HybridTopFieldDocSortCollectorTests extends HybridCollectorTestCase
                 ((Number) fieldDoc.fields[fieldDoc.fields.length - 1]).intValue()
             );
         }
+    }
+
+    public void testTotalHitsRelation_whenHitCountEqualsThreshold_thenEqualTo() {
+        assertEquals(TotalHits.Relation.EQUAL_TO, collectFourDocsAndGetRelation(4));
+    }
+
+    public void testTotalHitsRelation_whenHitCountExceedsThreshold_thenGreaterThanOrEqualTo() {
+        assertEquals(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO, collectFourDocsAndGetRelation(3));
+    }
+
+    @SneakyThrows
+    private TotalHits.Relation collectFourDocsAndGetRelation(final int totalHitsThreshold) {
+        final Directory directory = newDirectory();
+        final IndexWriter w = new IndexWriter(directory, newIndexWriterConfig());
+
+        List<Document> documents = new ArrayList<>();
+        int[] docIdValues = new int[] { DOC_ID_1, DOC_ID_2, DOC_ID_3, DOC_ID_4 };
+        for (int i = 0; i < docIdValues.length; i++) {
+            Document document = new Document();
+            document.add(new NumericDocValuesField("_id", docIdValues[i]));
+            document.add(new IntField(INT_FIELD_NAME, (i + 1) * 100, Field.Store.YES));
+            documents.add(document);
+        }
+        w.addDocuments(documents);
+        w.commit();
+
+        DirectoryReader reader = DirectoryReader.open(w);
+        LeafReaderContext leafReaderContext = reader.getContext().leaves().get(0);
+
+        HybridTopFieldDocSortCollector hybridTopFieldDocSortCollector = new SimpleFieldCollector(
+            NUM_DOCS,
+            new HitsThresholdChecker(totalHitsThreshold),
+            new Sort(new SortField(DOC_FIELD_NAME, SortField.Type.DOC))
+        );
+        hybridTopFieldDocSortCollector.setWeight(mock(Weight.class));
+        LeafCollector leafCollector = hybridTopFieldDocSortCollector.getLeafCollector(leafReaderContext);
+
+        int[] docIdsForQuery = docIdValues.clone();
+        Arrays.sort(docIdsForQuery);
+        final List<Float> scores = Stream.generate(() -> random().nextFloat()).limit(NUM_DOCS).collect(Collectors.toList());
+        HybridSubQueryScorer scorer = new HybridSubQueryScorer(1);
+        leafCollector.setScorer(scorer);
+        collectDocsAndScores(scorer, scores, leafCollector, 0, docIdsForQuery);
+
+        List<TopFieldDocs> topFieldDocs = hybridTopFieldDocSortCollector.topDocs();
+        assertEquals(4, topFieldDocs.get(0).totalHits.value());
+        TotalHits.Relation relation = topFieldDocs.get(0).totalHits.relation();
+
+        w.close();
+        reader.close();
+        directory.close();
+        return relation;
     }
 }

@@ -11,6 +11,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
 
 import static org.mockito.Mockito.mock;
@@ -501,5 +502,52 @@ public class HybridTopScoreDocCollectorTests extends HybridCollectorTestCase {
         w.close();
         reader.close();
         directory.close();
+    }
+
+    public void testTotalHitsRelation_whenHitCountEqualsThreshold_thenEqualTo() {
+        assertEquals(TotalHits.Relation.EQUAL_TO, collectThreeDocsAndGetRelation(3));
+    }
+
+    public void testTotalHitsRelation_whenHitCountExceedsThreshold_thenGreaterThanOrEqualTo() {
+        assertEquals(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO, collectThreeDocsAndGetRelation(2));
+    }
+
+    @SneakyThrows
+    private TotalHits.Relation collectThreeDocsAndGetRelation(final int totalHitsThreshold) {
+        final Directory directory = newDirectory();
+        final IndexWriter w = new IndexWriter(directory, newIndexWriterConfig());
+        FieldType ft = new FieldType(TextField.TYPE_NOT_STORED);
+        ft.freeze();
+
+        w.addDocument(getDocument(TEXT_FIELD_NAME, DOC_ID_1, FIELD_1_VALUE, ft));
+        w.addDocument(getDocument(TEXT_FIELD_NAME, DOC_ID_2, FIELD_2_VALUE, ft));
+        w.addDocument(getDocument(TEXT_FIELD_NAME, DOC_ID_3, FIELD_3_VALUE, ft));
+        w.commit();
+
+        DirectoryReader reader = DirectoryReader.open(w);
+        LeafReaderContext leafReaderContext = reader.getContext().leaves().get(0);
+
+        HybridTopScoreDocCollector hybridTopScoreDocCollector = new HybridTopScoreDocCollector(
+            NUM_DOCS,
+            new HitsThresholdChecker(totalHitsThreshold)
+        );
+        hybridTopScoreDocCollector.setWeight(mock(Weight.class));
+        LeafCollector leafCollector = hybridTopScoreDocCollector.getLeafCollector(leafReaderContext);
+
+        int[] docIds = new int[] { DOC_ID_1, DOC_ID_2, DOC_ID_3 };
+        Arrays.sort(docIds);
+        final List<Float> scores = Stream.generate(() -> random().nextFloat()).limit(NUM_DOCS).collect(Collectors.toList());
+        HybridSubQueryScorer scorer = new HybridSubQueryScorer(1);
+        leafCollector.setScorer(scorer);
+        collectDocsAndScores(scorer, scores, leafCollector, 0, docIds);
+
+        List<TopDocs> topDocs = hybridTopScoreDocCollector.topDocs();
+        assertEquals(3, topDocs.get(0).totalHits.value());
+        TotalHits.Relation relation = topDocs.get(0).totalHits.relation();
+
+        w.close();
+        reader.close();
+        directory.close();
+        return relation;
     }
 }
