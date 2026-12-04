@@ -201,6 +201,47 @@ public class FusionConfigResolverTests extends OpenSearchTestCase {
         assertNull(FusionConfigResolver.resolve(new SearchRequest("idx-a", "idx-b")));
     }
 
+    /**
+     * Core starts its index-default loop from {@code _none} and lets any index replace that, so an index that sets
+     * {@code _none} explicitly leaves the choice to the next one: {@code [_none, P]} runs P. Only the order matters —
+     * {@code [P, _none]} differs from P and collapses to no pipeline, as core does.
+     */
+    public void testResolve_whenTheFirstIndexDefaultIsNone_thenTheNextDefaultIsRead() throws Exception {
+        SearchPipelineMetadata pipelines = new SearchPipelineMetadata(Map.of("mm", minMaxPipeline("mm")));
+
+        initClusterUtilWithIndexDefaults(pipelines, "_none", "mm");
+        assertNotNull(FusionConfigResolver.resolve(new SearchRequest("idx-0", "idx-1")));
+        assertTrue(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx-0", "idx-1")));
+
+        initClusterUtilWithIndexDefaults(pipelines, "mm", "_none");
+        assertNull(FusionConfigResolver.resolve(new SearchRequest("idx-0", "idx-1")));
+        assertFalse(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx-0", "idx-1")));
+
+        initClusterUtilWithIndexDefaults(pipelines, "_none", "_none");
+        assertNull(FusionConfigResolver.resolve(new SearchRequest("idx-0", "idx-1")));
+    }
+
+    /** Concrete indices {@code idx-0}, {@code idx-1}, ... whose {@code index.search.default_pipeline} are the given ids. */
+    private void initClusterUtilWithIndexDefaults(final SearchPipelineMetadata pipelineMetadata, final String... defaultPipelineIds) {
+        Metadata metadata = mock(Metadata.class);
+        ClusterState clusterState = mock(ClusterState.class);
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.state()).thenReturn(clusterState);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(clusterState.getMetadata()).thenReturn(metadata);
+        when(metadata.custom(SearchPipelineMetadata.TYPE)).thenReturn(pipelineMetadata);
+        Index[] indices = new Index[defaultPipelineIds.length];
+        for (int i = 0; i < defaultPipelineIds.length; i++) {
+            indices[i] = new Index("idx-" + i, "uuid-" + i);
+            when(metadata.index(indices[i])).thenReturn(
+                IndexMetadata.builder("idx-" + i).settings(indexSettingsWithDefaultPipeline(defaultPipelineIds[i])).build()
+            );
+        }
+        IndexNameExpressionResolver resolver = mock(IndexNameExpressionResolver.class);
+        when(resolver.concreteIndices(any(ClusterState.class), any(org.opensearch.action.IndicesRequest.class))).thenReturn(indices);
+        NeuralSearchClusterUtil.instance().initialize(clusterService, resolver);
+    }
+
     // ---- resolvedPipelineHasResponseProcessors ----
 
     private PipelineConfiguration pipelineWithResponseProcessor(String id) throws Exception {
@@ -284,5 +325,128 @@ public class FusionConfigResolverTests extends OpenSearchTestCase {
                 new SearchRequest("idx").source(new SearchSourceBuilder()).pipeline("rp")
             )
         );
+    }
+
+    // ---- resolvedPipelineHasScoreHybridizationProcessor (classic hybrid.weights needs a reader) ----
+
+    public void testResolvedPipelineHasScoreHybridizationProcessor_whenNamedOrDefaultPipelineCarriesOne_thenTrue() throws Exception {
+        initClusterUtil(new SearchPipelineMetadata(Map.of("rp", pipelineWithResponseProcessor("rp"), "mm", minMaxPipeline("mm"))), null);
+        assertTrue(
+            "normalization-processor",
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx").pipeline("mm"))
+        );
+        assertFalse(
+            "a pipeline with only response processors reads no weights",
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx").pipeline("rp"))
+        );
+        assertFalse(
+            "_none",
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx").pipeline("_none"))
+        );
+        assertFalse(
+            "no pipeline resolved at all",
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx"))
+        );
+        assertFalse(
+            "unknown id resolves to nothing",
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx").pipeline("missing"))
+        );
+
+        initClusterUtil(new SearchPipelineMetadata(Map.of("mm", minMaxPipeline("mm"))), indexSettingsWithDefaultPipeline("mm"));
+        assertTrue("index default", FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest(INDEX)));
+        initClusterUtil(new SearchPipelineMetadata(Map.of("mm", minMaxPipeline("mm"))), indexSettingsWithDefaultPipeline("_none"));
+        assertFalse(
+            "index default of _none",
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest(INDEX))
+        );
+    }
+
+    public void testResolvedPipelineHasScoreHybridizationProcessor_whenScoreRankerProcessor_thenTrue() throws Exception {
+        XContentBuilder builder = XContentFactory.jsonBuilder()
+            .startObject()
+            .startArray("phase_results_processors")
+            .startObject()
+            .startObject("score-ranker-processor")
+            .startObject("combination")
+            .field("technique", "rrf")
+            .endObject()
+            .endObject()
+            .endObject()
+            .endArray()
+            .endObject();
+        PipelineConfiguration rrf = new PipelineConfiguration("rrf", BytesReference.bytes(builder), MediaTypeRegistry.JSON);
+        initClusterUtil(new SearchPipelineMetadata(Map.of("rrf", rrf)), null);
+        assertTrue(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx").pipeline("rrf")));
+    }
+
+    public void testResolvedPipelineHasScoreHybridizationProcessor_whenInlineBody_thenTheBodyIsRead() {
+        // Core builds its ad-hoc pipeline from a deep copy of the body, so the body is read as written: only a hybridizing
+        // phase-results processor counts, as for a named pipeline.
+        assertFalse(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(requestWithInlinePipeline(Map.of())));
+        assertFalse(
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(
+                requestWithInlinePipeline(Map.of("phase_results_processors", List.of()))
+            )
+        );
+        for (String processor : List.of("normalization-processor", "score-ranker-processor")) {
+            assertTrue(
+                processor,
+                FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(
+                    requestWithInlinePipeline(Map.of("phase_results_processors", List.of(Map.of(processor, Map.of()))))
+                )
+            );
+        }
+        // Next to a named pipeline the body is core's 400: answered true, so nothing here acts on a request core rejects.
+        SearchRequest inlineAndNamed = requestWithInlinePipeline(Map.of());
+        inlineAndNamed.pipeline("my-pipeline");
+        assertTrue(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(inlineAndNamed));
+        // A source without an inline body is no inline body; _none is then answered before any cluster state is consulted.
+        assertFalse(
+            FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(
+                new SearchRequest("idx").source(new SearchSourceBuilder()).pipeline("_none")
+            )
+        );
+    }
+
+    /**
+     * Core applies index defaults only to a request that names indices, so {@code GET /_search} and an index-less
+     * {@code _msearch} item run no pipeline unless they name one: the hybridization check answers false for them. {@link FusionConfigResolver#resolve}
+     * keeps reading the defaults of every index such a request reaches, which is what {@code fusion: "pipeline"} has done
+     * since it shipped.
+     */
+    public void testResolvedPipelineHasScoreHybridizationProcessor_whenTheRequestNamesNoIndex_thenNoIndexDefaultApplies() throws Exception {
+        initClusterUtil(new SearchPipelineMetadata(Map.of("mm", minMaxPipeline("mm"))), indexSettingsWithDefaultPipeline("mm"));
+        assertTrue(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest(INDEX)));
+        assertFalse(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest()));
+        assertTrue(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest().pipeline("mm")));
+        assertNotNull(FusionConfigResolver.resolve(new SearchRequest()));
+    }
+
+    public void testResolvedPipelineHasScoreHybridizationProcessor_whenNoClusterState_thenTrue() throws Exception {
+        // Nothing to consult: answer in the direction that keeps today's behaviour rather than refuse on no evidence.
+        NeuralSearchClusterUtil.instance().initialize(null, null);
+        try {
+            assertTrue(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx").pipeline("mm")));
+            assertTrue(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx")));
+        } finally {
+            initClusterUtil(new SearchPipelineMetadata(Map.of("mm", minMaxPipeline("mm"))), null);
+        }
+    }
+
+    public void testResolvedPipelineHasScoreHybridizationProcessor_whenPhaseResultsProcessorsAreOfOtherKinds_thenFalse() throws Exception {
+        // Entries that are not maps, and processor maps of another type, are walked past; only the two hybridizers count.
+        XContentBuilder builder = XContentFactory.jsonBuilder()
+            .startObject()
+            .startArray("phase_results_processors")
+            .value("not-a-processor-map")
+            .startObject()
+            .startObject("some-other-processor")
+            .endObject()
+            .endObject()
+            .endArray()
+            .endObject();
+        PipelineConfiguration other = new PipelineConfiguration("other", BytesReference.bytes(builder), MediaTypeRegistry.JSON);
+        initClusterUtil(new SearchPipelineMetadata(Map.of("other", other)), null);
+        assertFalse(FusionConfigResolver.resolvedPipelineHasScoreHybridizationProcessor(new SearchRequest("idx").pipeline("other")));
     }
 }

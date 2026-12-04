@@ -11,6 +11,8 @@ import java.util.Objects;
 import lombok.AccessLevel;
 import lombok.NoArgsConstructor;
 import org.opensearch.action.search.SearchRequest;
+import org.opensearch.neuralsearch.processor.NormalizationProcessor;
+import org.opensearch.neuralsearch.processor.RRFProcessor;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.service.ClusterService;
@@ -34,8 +36,8 @@ import org.opensearch.search.pipeline.SearchPipelineService;
  *       (mutually exclusive, not prioritized).</li>
  *   <li>Inline body block → read directly from the request source (an ad-hoc pipeline, never in cluster state).</li>
  *   <li>Named param → read that pipeline's config from cluster-state metadata by id.</li>
- *   <li>Index default ({@code index.search.default_pipeline}) → first concrete index's default wins; a second index
- *       with a different default collapses to {@code _none}.</li>
+ *   <li>Index default ({@code index.search.default_pipeline}) → the first concrete index's default other than
+ *       {@code _none} wins; a later index with a different default collapses to {@code _none}.</li>
  *   <li>Else {@code _none} → no pipeline (returns null; the caller fails fast).</li>
  * </ol>
  */
@@ -120,16 +122,16 @@ final class FusionConfigResolver {
      * say) is invisible to them; a caller that would otherwise hand a processor a number it is about to replace uses this
      * to leave the response as core built it instead.
      *
-     * <p>Answers {@code true} when it cannot tell: an inline pipeline body has been drained by core before rewrite (see
-     * {@link #resolve}), and a cluster state that is not available says nothing about the pipeline. Both are the
-     * fail-closed direction — the caller keeps today's behaviour. Never throws: the conflicting inline-plus-named shape is
-     * left for {@link #resolve} to report.
+     * <p>Answers {@code true} for any inline pipeline body, without reading it, and when a cluster state is not available.
+     * Core keeps the body whole since it builds its ad-hoc pipeline from a deep copy, so the body could be read; answering
+     * {@code true} is the fail-closed direction kept deliberately — the caller keeps today's behaviour — and reading it is a
+     * separate change, together with {@link #resolve}'s inline-body handling. Never throws: the conflicting
+     * inline-plus-named shape is left for {@link #resolve} to report.
      */
     static boolean resolvedPipelineHasResponseProcessors(SearchRequest searchRequest) {
         SearchSourceBuilder source = searchRequest.source();
         if (Objects.nonNull(source) && Objects.nonNull(source.searchPipelineSource())) {
-            // Drained to {} by core in the common case, which is indistinguishable from "no response processors"; treat any
-            // inline body as possibly carrying them.
+            // Not read: any inline body is taken as possibly carrying response processors (see the javadoc).
             return true;
         }
         ClusterService clusterService = NeuralSearchClusterUtil.instance().getClusterService();
@@ -152,9 +154,76 @@ final class FusionConfigResolver {
     }
 
     /**
+     * Whether the search pipeline core will run for this request carries a {@code normalization-processor} or a
+     * {@code score-ranker-processor} — the only two things that combine a classic hybrid's per-sub-query results — answered
+     * the way {@code SearchPipelineService#resolvePipeline} resolves the pipeline. Asked by two callers: {@link DefaultFusion}
+     * before core resolves the pipeline, to decide whether a classic hybrid runs in fused mode with the default techniques
+     * instead, and, for top-level {@code weights} on a request that stays classic, the weights check at the coordinator
+     * rewrite, since only such a processor reads them.
+     *
+     * <p>An inline pipeline body is read as written: core builds its ad-hoc pipeline from a deep copy of the body, so the
+     * request's own map stays whole for both callers. A request whose {@code indices} are empty ({@code GET /_search}, an
+     * index-less {@code _msearch} item) runs no index default, as in core; a point-in-time search over REST carries the
+     * point in time's indices, so their defaults apply. A pipeline id core does not know answers {@code false}; core refuses
+     * that request itself before any rewrite. Unlike core, which catches it and runs no pipeline, an
+     * {@code IndexNotFoundException} from resolving the index defaults propagates.
+     *
+     * <p>Answers {@code true} when it cannot tell, or when core is about to refuse the request: an inline body next to a
+     * named pipeline (core's 400), and a cluster state that is not available. Both keep today's behaviour for those shapes.
+     * {@code _none} is knowable without cluster state, so it is answered before that check. Never throws on the
+     * inline-plus-named shape.
+     */
+    static boolean resolvedPipelineHasScoreHybridizationProcessor(SearchRequest searchRequest) {
+        SearchSourceBuilder source = searchRequest.source();
+        String pipelineId = searchRequest.pipeline();
+        if (Objects.nonNull(source) && Objects.nonNull(source.searchPipelineSource())) {
+            return Objects.nonNull(pipelineId) || hasScoreHybridizationProcessor(source.searchPipelineSource());
+        }
+        if (NONE_PIPELINE_ID.equals(pipelineId)) {
+            return false;
+        }
+        ClusterService clusterService = NeuralSearchClusterUtil.instance().getClusterService();
+        if (Objects.isNull(clusterService)) {
+            return true;
+        }
+        if (Objects.isNull(pipelineId)) {
+            if (searchRequest.indices().length == 0) {
+                return false;
+            }
+            pipelineId = resolveIndexDefaultPipelineId(searchRequest);
+        }
+        if (Objects.isNull(pipelineId) || NONE_PIPELINE_ID.equals(pipelineId)) {
+            return false;
+        }
+        return hasScoreHybridizationProcessor(pipelineConfigById(clusterService, pipelineId));
+    }
+
+    /** Whether a pipeline config's {@code phase_results_processors} name a normalization or score-ranker processor. */
+    private static boolean hasScoreHybridizationProcessor(Map<String, Object> pipelineConfig) {
+        if (Objects.isNull(pipelineConfig)) {
+            return false;
+        }
+        Object phaseProcessors = pipelineConfig.get(FusionSpec.PHASE_RESULTS_PROCESSORS_KEY);
+        if ((phaseProcessors instanceof List) == false) {
+            return false;
+        }
+        for (Object processorEntry : (List<?>) phaseProcessors) {
+            if (processorEntry instanceof Map
+                && (((Map<?, ?>) processorEntry).containsKey(NormalizationProcessor.TYPE)
+                    || ((Map<?, ?>) processorEntry).containsKey(RRFProcessor.TYPE))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Reproduce core's index-default resolution: scan the concrete indices' {@code index.search.default_pipeline}
-     * settings — the first non-none default wins, but a second index with a different default collapses to
-     * {@code _none} (no pipeline). Returns the resolved id, {@code _none}, or null when no index declares a default.
+     * settings — the first default other than {@code _none} wins, because an index that sets {@code _none} leaves the
+     * choice to the next one exactly as core's own {@code _none} starting value does; a later index with a different
+     * default collapses to {@code _none} (no pipeline). Returns the resolved id, {@code _none}, or null when no index
+     * declares a default. "First" is the order core's index resolution returns, which is not the order of the request, so
+     * targets mixing {@code _none} and a pipeline resolve as core resolves them on this node, not by their position.
      */
     private static String resolveIndexDefaultPipelineId(SearchRequest searchRequest) {
         List<IndexMetadata> indices = NeuralSearchClusterUtil.instance().getIndexMetadataList(searchRequest);
@@ -168,7 +237,7 @@ final class FusionConfigResolver {
                 continue;
             }
             String current = IndexSettings.DEFAULT_SEARCH_PIPELINE.get(indexSettings);
-            if (Objects.isNull(pipelineId)) {
+            if (Objects.isNull(pipelineId) || NONE_PIPELINE_ID.equals(pipelineId)) {
                 pipelineId = current;
             } else if (pipelineId.equals(current) == false) {
                 return NONE_PIPELINE_ID; // conflicting defaults across targeted indices → no pipeline

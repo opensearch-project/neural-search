@@ -32,6 +32,7 @@ import static org.opensearch.neuralsearch.util.TestUtils.PARAM_NAME_WEIGHTS;
 import static org.opensearch.neuralsearch.util.TestUtils.RELATION_EQUAL_TO;
 import static org.opensearch.neuralsearch.util.TestUtils.TEST_DIMENSION;
 import static org.opensearch.neuralsearch.util.TestUtils.TEST_SPACE_TYPE;
+import static org.opensearch.neuralsearch.util.TestUtils.assertKnnWithinTopDocsExplanation;
 import static org.opensearch.neuralsearch.util.TestUtils.createRandomVector;
 import static org.opensearch.neuralsearch.util.TestUtils.getMaxScore;
 import static org.opensearch.neuralsearch.util.AggregationsTestUtils.getNestedHits;
@@ -202,7 +203,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         assertEquals(1, ((List) hit1DetailsForHit2.get("details")).size());
 
         Map<String, Object> explanationsHit2 = getListOfValues(hit1DetailsForHit2, "details").get(0);
-        assertEquals("within top 3 docs", explanationsHit2.get("description"));
+        assertKnnWithinTopDocsExplanation(3, explanationsHit2.get("description"));
         assertTrue((double) explanationsHit2.get("value") > 0.0f);
         assertEquals(0, ((List) explanationsHit2.get("details")).size());
 
@@ -242,7 +243,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         assertEquals(1, ((List) hit3DetailsForHit1.get("details")).size());
 
         Map<String, Object> explanationsHit3 = getListOfValues(hit3DetailsForHit1, "details").get(0);
-        assertEquals("within top 3 docs", explanationsHit3.get("description"));
+        assertKnnWithinTopDocsExplanation(3, explanationsHit3.get("description"));
         assertEquals(0, getListOfValues(explanationsHit3, "details").size());
         assertTrue((double) explanationsHit3.get("value") > 0.0f);
 
@@ -620,7 +621,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         assertEquals(1, ((List) hit1DetailsForHit2.get("details")).size());
 
         Map<String, Object> explanationsHit2 = getListOfValues(hit1DetailsForHit2, "details").get(0);
-        assertEquals("within top 3 docs", explanationsHit2.get("description"));
+        assertKnnWithinTopDocsExplanation(3, explanationsHit2.get("description"));
         assertTrue((double) explanationsHit2.get("value") > 0.0f);
         assertEquals(0, ((List) explanationsHit2.get("details")).size());
 
@@ -660,7 +661,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         assertEquals(1, ((List) hit3DetailsForHit1.get("details")).size());
 
         Map<String, Object> explanationsHit3 = getListOfValues(hit3DetailsForHit1, "details").get(0);
-        assertEquals("within top 3 docs", explanationsHit3.get("description"));
+        assertKnnWithinTopDocsExplanation(3, explanationsHit3.get("description"));
         assertEquals(0, getListOfValues(explanationsHit3, "details").size());
         assertTrue((double) explanationsHit3.get("value") > 0.0f);
 
@@ -747,6 +748,120 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         Map<String, Object> searchHit1 = hitsNestedList.get(0);
         Map<String, Object> topLevelExplanationsHit1 = getValueByKey(searchHit1, "_explanation");
         assertExplanation(topLevelExplanationsHit1, searchHit1, hitsNestedList, true);
+    }
+
+    @SneakyThrows
+    public void testExplain_whenEnabled_thenScoresAndOrderMatchRequestWithoutExplain() {
+        // l2 only drifts on more than one shard (float rounding of the second pass), so run both layouts
+        for (int shards : List.of(1, 3)) {
+            String indexName = "test-hybrid-explain-scores-unchanged-" + shards;
+            createIndex(
+                indexName,
+                String.format(
+                    Locale.ROOT,
+                    "{\"settings\": {\"number_of_shards\": %d, \"number_of_replicas\": 0}, \"mappings\": {\"properties\": {\"%s\": {\"type\": \"text\"}}}}",
+                    shards,
+                    TEST_TEXT_FIELD_NAME_1
+                )
+            );
+            // every document matches "spindle" with a different amount of padding, every even id also matches "motor"
+            List<Map<String, String>> docs = new ArrayList<>();
+            for (int id = 1; id <= 20; id++) {
+                String text = "spindle" + " w".repeat(id % 7) + (id % 2 == 0 ? " motor".repeat(1 + id % 3) : "");
+                docs.add(Map.of("id", Integer.toString(id), "text", text));
+            }
+            bulkAddDocuments(indexName, TEST_TEXT_FIELD_NAME_1, "_none", docs);
+
+            HybridQueryBuilder hybridQueryBuilder = new HybridQueryBuilder();
+            hybridQueryBuilder.add(QueryBuilders.matchQuery(TEST_TEXT_FIELD_NAME_1, "spindle"));
+            hybridQueryBuilder.add(QueryBuilders.matchQuery(TEST_TEXT_FIELD_NAME_1, "motor"));
+
+            for (String technique : List.of("min_max", "z_score", "l2", "rrf")) {
+                String pipeline = "explain-scores-unchanged-" + technique;
+                if ("rrf".equals(technique)) {
+                    createRRFSearchPipeline(pipeline, List.of(), true);
+                } else {
+                    createSearchPipeline(pipeline, technique, Map.of(), DEFAULT_COMBINATION_METHOD, Map.of(), true);
+                }
+                String label = technique + " on " + shards + " shard(s)";
+                List<Map<String, Object>> withoutExplain = searchHybridWithMinScore(indexName, hybridQueryBuilder, pipeline, false, null);
+                assertExplainDoesNotChangeHits(
+                    label,
+                    technique,
+                    withoutExplain,
+                    searchHybridWithMinScore(indexName, hybridQueryBuilder, pipeline, true, null)
+                );
+
+                // min_score filters the combined scores, and the response processor pairs hits with explanations by
+                // position. Before the fix the explanations were filtered on once-normalized scores and the hits on
+                // twice-normalized ones: with z_score on 1 shard this min_score kept 2 explanations for 4 hits, a 500
+                float minScore = (float) (((double) withoutExplain.get(1).get("_score") + (double) withoutExplain.get(2).get("_score"))
+                    / 2);
+                assertExplainDoesNotChangeHits(
+                    label + " with min_score " + minScore,
+                    technique,
+                    searchHybridWithMinScore(indexName, hybridQueryBuilder, pipeline, false, minScore),
+                    searchHybridWithMinScore(indexName, hybridQueryBuilder, pipeline, true, minScore)
+                );
+            }
+        }
+    }
+
+    private List<Map<String, Object>> searchHybridWithMinScore(
+        final String indexName,
+        final HybridQueryBuilder hybridQueryBuilder,
+        final String pipeline,
+        final boolean explain,
+        final Float minScore
+    ) {
+        return getNestedHits(
+            search(
+                indexName,
+                hybridQueryBuilder,
+                null,
+                20,
+                Map.of("search_pipeline", pipeline, "explain", Boolean.toString(explain)),
+                null,
+                null,
+                null,
+                false,
+                null,
+                0,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                minScore
+            )
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertExplainDoesNotChangeHits(
+        final String label,
+        final String technique,
+        final List<Map<String, Object>> withoutExplain,
+        final List<Map<String, Object>> withExplain
+    ) {
+        assertEquals(label, withoutExplain.size(), withExplain.size());
+        for (int i = 0; i < withoutExplain.size(); i++) {
+            assertEquals(label + " _id at position " + i, withoutExplain.get(i).get("_id"), withExplain.get(i).get("_id"));
+            double score = (double) withoutExplain.get(i).get("_score");
+            assertEquals(label + " _score at position " + i, score, (double) withExplain.get(i).get("_score"), 0.0);
+
+            // the top node is the shipped _score; its children are the normalized sub-query scores it was combined from:
+            // rrf sums them, arithmetic_mean divides by both equal-weight sub-queries, matched or not
+            Map<String, Object> explanation = (Map<String, Object>) withExplain.get(i).get("_explanation");
+            assertEquals(label + " explanation value at position " + i, score, (double) explanation.get("value"), 0.0);
+            double sumOfChildren = 0;
+            for (Map<String, Object> child : (List<Map<String, Object>>) explanation.get("details")) {
+                sumOfChildren += (double) child.get("value");
+            }
+            double combinedChildren = "rrf".equals(technique) ? sumOfChildren : sumOfChildren / 2;
+            assertEquals(label + " explanation children at position " + i, score, combinedChildren, 1e-5);
+        }
     }
 
     @SneakyThrows

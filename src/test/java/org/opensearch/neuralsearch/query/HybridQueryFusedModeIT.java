@@ -1289,6 +1289,20 @@ public class HybridQueryFusedModeIT extends BaseNeuralSearchIT {
 
         Map<String, String> usePipeline = Map.of("search_pipeline", pipeline);
         List<Map.Entry<String, Double>> classic = idsAndScores(search(index, classicQuery, null, WINDOW, usePipeline, null));
+        if (weights.isEmpty() == false) {
+            String requestOverridePipeline = pipeline + "-request-override-base";
+            createRRFSearchPipeline(requestOverridePipeline, List.of(), rankConstant, false);
+            HybridQueryBuilder classicRequestOverride = withParityLegs(new HybridQueryBuilder()).paginationDepth(WINDOW)
+                .weights(weights.stream().map(Double::floatValue).toList());
+            List<Map.Entry<String, Double>> requestOverride = idsAndScores(
+                search(index, classicRequestOverride, null, WINDOW, Map.of("search_pipeline", requestOverridePipeline), null)
+            );
+            assertEquals(
+                "classic request weights equal the same score-ranker weights configured in the pipeline",
+                classic,
+                requestOverride
+            );
+        }
         String what = "rank_constant=" + rankConstant + ", weights=" + weights;
         for (Map.Entry<String, List<Map.Entry<String, Double>>> fused : Map.of(
             "fused inline config",
@@ -1398,6 +1412,344 @@ public class HybridQueryFusedModeIT extends BaseNeuralSearchIT {
     }
 
     /**
+     * Top-level {@code hybrid.weights}: the request's combination weights, over whatever techniques the block or the pipeline
+     * resolved. Two legs that disagree on purpose — one ranks by {@code rank}, the other by its reciprocal — so the fused
+     * order is decided by the weights alone and flips with them; symmetric weights would rank like no weights and prove
+     * nothing. On 4 shards, where coordinator-side fusion could plausibly disagree with the single-shard case.
+     */
+    @SneakyThrows
+    public void testFusedMode_whenRequestWeights_thenOrderFollowsThemAndEqualsTheLongForm() {
+        ensureCombinationParityIndex();
+
+        List<Map<String, Object>> rankHeavy = getNestedHits(
+            searchRaw("/" + INDEX_FOR_COMBINATION_PARITY + "/_search", "{\"query\":" + disagreeingLegsQuery("{}", "[0.9,0.1]") + "}")
+        );
+        List<Map<String, Object>> reciprocalHeavy = getNestedHits(
+            searchRaw("/" + INDEX_FOR_COMBINATION_PARITY + "/_search", "{\"query\":" + disagreeingLegsQuery("{}", "[0.1,0.9]") + "}")
+        );
+        assertEquals("rank-heavy weights put the highest rank first", String.valueOf(COMBINATION_PARITY_DOCS), rankHeavy.get(0).get("_id"));
+        assertEquals("reciprocal-heavy weights put the lowest rank first", "1", reciprocalHeavy.get(0).get("_id"));
+
+        // The shorthand is the long form with the defaults spelled out: same documents, same scores, to the last digit.
+        List<Map<String, Object>> longForm = getNestedHits(
+            searchRaw(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":"
+                    + disagreeingLegsQuery(
+                        "{\"normalization\":{\"technique\":\"min_max\"},"
+                            + "\"combination\":{\"technique\":\"arithmetic_mean\",\"parameters\":{\"weights\":[0.1,0.9]}}}"
+                    )
+                    + "}"
+            )
+        );
+        assertEquals(idsAndScores(longForm), idsAndScores(reciprocalHeavy));
+    }
+
+    /**
+     * {@code source: "pipeline"} + {@code weights}: the techniques are the pipeline's, the weights are this request's, and
+     * the pipeline is not touched. Proven both ways — the request's weights decide the order against the pipeline's own,
+     * and the scores are the pipeline's technique's ({@code l2}), not the defaults' — because a shorthand that silently
+     * fell back to min_max would still pass an order-only check.
+     */
+    @SneakyThrows
+    public void testFusedMode_whenSourcePipelinePlusRequestWeights_thenPipelineTechniquesWithRequestWeights() {
+        ensureCombinationParityIndex();
+        String pipeline = "fused-request-weights-l2";
+        createSearchPipeline(pipeline, "l2", "arithmetic_mean", Map.of("weights", "[0.9, 0.1]"));
+
+        List<Map<String, Object>> pipelineWeights = getNestedHits(
+            searchRawWithParams(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":" + disagreeingLegsQuery("\"pipeline\"") + "}",
+                Map.of("search_pipeline", pipeline)
+            )
+        );
+        List<Map<String, Object>> requestWeights = getNestedHits(
+            searchRawWithParams(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":" + disagreeingLegsQuery("\"pipeline\"", "[0.1,0.9]") + "}",
+                Map.of("search_pipeline", pipeline)
+            )
+        );
+        assertEquals(
+            "control: the pipeline's rank-heavy weights",
+            String.valueOf(COMBINATION_PARITY_DOCS),
+            pipelineWeights.get(0).get("_id")
+        );
+        assertEquals("the request's reciprocal-heavy weights win", "1", requestWeights.get(0).get("_id"));
+
+        List<Map<String, Object>> inlineL2 = getNestedHits(
+            searchRaw(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":"
+                    + disagreeingLegsQuery(
+                        "{\"normalization\":{\"technique\":\"l2\"},"
+                            + "\"combination\":{\"technique\":\"arithmetic_mean\",\"parameters\":{\"weights\":[0.1,0.9]}}}"
+                    )
+                    + "}"
+            )
+        );
+        assertEquals(
+            "pipeline techniques + request weights == the same spelled out inline",
+            idsAndScores(inlineL2),
+            idsAndScores(requestWeights)
+        );
+        List<Map<String, Object>> inlineMinMax = getNestedHits(
+            searchRaw("/" + INDEX_FOR_COMBINATION_PARITY + "/_search", "{\"query\":" + disagreeingLegsQuery("{}", "[0.1,0.9]") + "}")
+        );
+        assertNotEquals(
+            "the normalization came from the pipeline, not from the defaults",
+            idsAndScores(inlineMinMax),
+            idsAndScores(requestWeights)
+        );
+
+        // The pipeline itself still fuses by its own weights for a request that does not override them.
+        List<Map<String, Object>> pipelineAgain = getNestedHits(
+            searchRawWithParams(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":" + disagreeingLegsQuery("\"pipeline\"") + "}",
+                Map.of("search_pipeline", pipeline)
+            )
+        );
+        assertEquals(idsAndScores(pipelineWeights), idsAndScores(pipelineAgain));
+    }
+
+    /**
+     * Classic hybrid reads the same top-level request weights in its phase-results processor. The request overrides only
+     * the configured weights: techniques still come from the attached pipeline, and a later request without an override
+     * sees the pipeline's original weights rather than shared mutable state.
+     */
+    @SneakyThrows
+    public void testClassicMode_whenTopLevelRequestWeights_thenOverridePipelineWeightsWithoutMutation() {
+        ensureCombinationParityIndex();
+        String configuredPipeline = "classic-request-weights-l2-configured";
+        String equivalentPipeline = "classic-request-weights-l2-equivalent";
+        createSearchPipeline(configuredPipeline, "l2", "arithmetic_mean", Map.of("weights", "[0.9, 0.1]"));
+        createSearchPipeline(equivalentPipeline, "l2", "arithmetic_mean", Map.of("weights", "[0.1, 0.9]"));
+
+        Map<String, String> configured = Map.of("search_pipeline", configuredPipeline);
+        List<Map<String, Object>> configuredHits = getNestedHits(
+            searchRawWithParams(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":" + disagreeingLegsQuery(null) + "}",
+                configured
+            )
+        );
+        List<Map<String, Object>> requestOverride = getNestedHits(
+            searchRawWithParams(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":" + disagreeingLegsQuery(null, "[0.1,0.9]") + "}",
+                configured
+            )
+        );
+        List<Map<String, Object>> configuredEquivalent = getNestedHits(
+            searchRawWithParams(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":" + disagreeingLegsQuery(null) + "}",
+                Map.of("search_pipeline", equivalentPipeline)
+            )
+        );
+
+        assertEquals("control: configured rank-heavy weights", String.valueOf(COMBINATION_PARITY_DOCS), configuredHits.get(0).get("_id"));
+        assertEquals("request weights reverse the classic ranking", "1", requestOverride.get(0).get("_id"));
+        assertEquals(
+            "request override equals the same weights configured in a pipeline",
+            idsAndScores(configuredEquivalent),
+            idsAndScores(requestOverride)
+        );
+
+        List<Map<String, Object>> configuredAgain = getNestedHits(
+            searchRawWithParams(
+                "/" + INDEX_FOR_COMBINATION_PARITY + "/_search",
+                "{\"query\":" + disagreeingLegsQuery(null) + "}",
+                configured
+            )
+        );
+        assertEquals("request override must not mutate shared pipeline state", idsAndScores(configuredHits), idsAndScores(configuredAgain));
+    }
+
+    /**
+     * Classic weights are read by the pipeline's normalization or score-ranker processor. A request that resolves to no such
+     * processor runs in fusion mode with the default techniques (DefaultFusion), and the weights apply there exactly as they
+     * do on {@code fusion: {}}. Where such a request stays classic — {@code size: 0} — nothing would read the weights, so they
+     * are still refused rather than answered at HTTP 200 with the weights ignored. An inline pipeline body that carries the
+     * processor keeps the request classic, and the processor reads the weights.
+     */
+    @SneakyThrows
+    public void testClassicMode_whenRequestWeightsAndNoPhaseResultsProcessor_thenFusesWithTheDefaultsAndTheWeights() {
+        ensureCombinationParityIndex();
+        String endpoint = "/" + INDEX_FOR_COMBINATION_PARITY + "/_search";
+        String weighted = "{\"query\":" + disagreeingLegsQuery(null, "[0.1,0.9]") + "}";
+        String weightedDefaultFusion = "{\"query\":" + disagreeingLegsQuery("{}", "[0.1,0.9]") + "}";
+        for (Map<String, String> params : List.of(Map.<String, String>of(), Map.of("search_pipeline", "_none"))) {
+            assertEquals(
+                params.toString(),
+                idsAndScores(getNestedHits(searchRawWithParams(endpoint, weightedDefaultFusion, params))),
+                idsAndScores(getNestedHits(searchRawWithParams(endpoint, weighted, params)))
+            );
+        }
+        Request sizeZero = new Request("POST", endpoint);
+        sizeZero.setJsonEntity("{\"size\":0,\"query\":" + disagreeingLegsQuery(null, "[0.1,0.9]") + "}");
+        ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(sizeZero));
+        assertEquals(RestStatus.BAD_REQUEST.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+        assertTrue(e.getMessage(), e.getMessage().contains("[hybrid] query [weights] requires a normalization or score-ranker processor"));
+
+        // An inline pipeline body that carries the processor is accepted, and the request weights override its configured
+        // ones exactly as they override a named pipeline's.
+        String inlinePipeline = "\"search_pipeline\":{\"phase_results_processors\":[{\"normalization-processor\":"
+            + "{\"normalization\":{\"technique\":\"l2\"},"
+            + "\"combination\":{\"technique\":\"arithmetic_mean\",\"parameters\":{\"weights\":[0.9,0.1]}}}}]}";
+        List<Map<String, Object>> inlineOverride = getNestedHits(
+            searchRawWithParams(endpoint, "{\"query\":" + disagreeingLegsQuery(null, "[0.1,0.9]") + "," + inlinePipeline + "}", Map.of())
+        );
+        String equivalentPipeline = "classic-request-weights-inline-equivalent";
+        createSearchPipeline(equivalentPipeline, "l2", "arithmetic_mean", Map.of("weights", "[0.1, 0.9]"));
+        List<Map<String, Object>> configuredEquivalent = getNestedHits(
+            searchRawWithParams(endpoint, "{\"query\":" + disagreeingLegsQuery(null) + "}", Map.of("search_pipeline", equivalentPipeline))
+        );
+        assertEquals("request weights reverse the inline pipeline's ranking", "1", inlineOverride.get(0).get("_id"));
+        assertEquals(
+            "inline-body override equals the same weights configured in a pipeline",
+            idsAndScores(configuredEquivalent),
+            idsAndScores(inlineOverride)
+        );
+    }
+
+    /**
+     * Classic weights are read from the request's top-level query and nowhere else, so a weighted classic hybrid placed
+     * anywhere else — here a post_filter, behind a pipeline that does carry the processor — is refused rather than having
+     * its weights silently ignored.
+     */
+    @SneakyThrows
+    public void testClassicMode_whenWeightedHybridIsNotTheRequestQuery_thenBadRequest() {
+        ensureCombinationParityIndex();
+        String pipeline = "classic-request-weights-post-filter";
+        createSearchPipeline(pipeline, "l2", "arithmetic_mean", Map.of());
+        String body = "{\"query\":{\"match_all\":{}},\"post_filter\":" + disagreeingLegsQuery(null, "[0.1,0.9]") + "}";
+        ResponseException e = expectThrows(
+            ResponseException.class,
+            () -> searchRawWithParams("/" + INDEX_FOR_COMBINATION_PARITY + "/_search", body, Map.of("search_pipeline", pipeline))
+        );
+        assertEquals(RestStatus.BAD_REQUEST.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+        assertTrue(
+            e.getMessage(),
+            e.getMessage().contains("[hybrid] query [weights] only apply to the request's top-level [hybrid] query")
+        );
+    }
+
+    /**
+     * A {@code wrapper} or {@code template} query at the top of the request holds the hybrid the request's query becomes, so
+     * a weighted classic hybrid they hold is accepted and its weights are applied — the same ranking as the weights
+     * configured in a pipeline.
+     */
+    @SneakyThrows
+    public void testClassicMode_whenWeightedHybridIsHeldByWrapperOrTemplate_thenWeightsApply() {
+        ensureCombinationParityIndex();
+        String endpoint = "/" + INDEX_FOR_COMBINATION_PARITY + "/_search";
+        String configuredPipeline = "classic-request-weights-held-configured";
+        String equivalentPipeline = "classic-request-weights-held-equivalent";
+        createSearchPipeline(configuredPipeline, "l2", "arithmetic_mean", Map.of("weights", "[0.9, 0.1]"));
+        createSearchPipeline(equivalentPipeline, "l2", "arithmetic_mean", Map.of("weights", "[0.1, 0.9]"));
+        List<Map<String, Object>> configuredEquivalent = getNestedHits(
+            searchRawWithParams(endpoint, "{\"query\":" + disagreeingLegsQuery(null) + "}", Map.of("search_pipeline", equivalentPipeline))
+        );
+
+        String weightedHybrid = disagreeingLegsQuery(null, "[0.1,0.9]");
+        String wrapped = "{\"query\":{\"wrapper\":{\"query\":\""
+            + java.util.Base64.getEncoder().encodeToString(weightedHybrid.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            + "\"}}}";
+        List<Map<String, Object>> throughWrapper = getNestedHits(
+            searchRawWithParams(endpoint, wrapped, Map.of("search_pipeline", configuredPipeline))
+        );
+        assertEquals("wrapper: request weights reverse the configured ranking", "1", throughWrapper.get(0).get("_id"));
+        assertEquals("wrapper: equals the same weights configured", idsAndScores(configuredEquivalent), idsAndScores(throughWrapper));
+
+        List<Map<String, Object>> throughTemplate = getNestedHits(
+            searchRawWithParams(
+                endpoint,
+                "{\"query\":{\"template\":" + weightedHybrid + "}}",
+                Map.of("search_pipeline", configuredPipeline)
+            )
+        );
+        assertEquals("template: request weights reverse the configured ranking", "1", throughTemplate.get(0).get("_id"));
+        assertEquals("template: equals the same weights configured", idsAndScores(configuredEquivalent), idsAndScores(throughTemplate));
+    }
+
+    /** The top-level shortcut's refusals, at HTTP 400 with the reason, through the REST layer. */
+    @SneakyThrows
+    public void testFusedMode_whenRequestWeightsMalformed_thenBadRequest() {
+        ensureCombinationParityIndex();
+        Map<String, String> refusals = Map.of(
+            // one explicit place for the weights, even when the two agree
+            disagreeingLegsQuery(
+                "{\"combination\":{\"technique\":\"arithmetic_mean\",\"parameters\":{\"weights\":[0.5,0.5]}}}",
+                "[0.5,0.5]"
+            ),
+            "cannot combine [weights] with [fusion.combination.parameters.weights]",
+            disagreeingLegsQuery("{}", "[]"),
+            "[weights] must not be empty",
+            disagreeingLegsQuery("\"pipeline\"", "[0.2,0.3,0.5]"),
+            "number of weights [3] must match number of sub-queries [2]",
+            disagreeingLegsQuery("{}", "\"0.5,0.5\""),
+            "[weights] must be a collection of numbers",
+            disagreeingLegsQuery("{}", "[0.7,0.7]"),
+            "sum of weights",
+            // the existing long form's empty list is refused too, the way the normalization-processor refuses it
+            disagreeingLegsQuery("{\"combination\":{\"technique\":\"arithmetic_mean\",\"parameters\":{\"weights\":[]}}}"),
+            "parameter [weights] must not be empty",
+            // the former fusion.weights location is not retained as an alias
+            disagreeingLegsQuery("{\"weights\":[0.5,0.5]}"),
+            "[fusion] contains unknown key [weights]"
+        );
+        for (Map.Entry<String, String> refusal : refusals.entrySet()) {
+            ResponseException e = expectThrows(
+                ResponseException.class,
+                () -> searchRaw("/" + INDEX_FOR_COMBINATION_PARITY + "/_search", "{\"query\":" + refusal.getKey() + "}")
+            );
+            assertEquals(refusal.getKey(), RestStatus.BAD_REQUEST.getStatus(), e.getResponse().getStatusLine().getStatusCode());
+            assertTrue(refusal.getKey() + " -> " + e.getMessage(), e.getMessage().contains(refusal.getValue()));
+        }
+    }
+
+    @SneakyThrows
+    private void ensureCombinationParityIndex() {
+        if (indexExists(INDEX_FOR_COMBINATION_PARITY) == false) {
+            createIndex(INDEX_FOR_COMBINATION_PARITY, indexConfigWithRankField(COMBINATION_PARITY_SHARDS));
+            for (int id = 1; id <= COMBINATION_PARITY_DOCS; id++) {
+                indexRankedDoc(INDEX_FOR_COMBINATION_PARITY, id, id * 10);
+            }
+        }
+    }
+
+    /**
+     * A hybrid whose two legs rank the fixture in opposite orders — by {@code rank} and by its reciprocal — under the
+     * given {@code fusion} value (object/string JSON), and optional top-level weights array JSON.
+     */
+    private String disagreeingLegsQuery(String fusionJson) {
+        return disagreeingLegsQuery(fusionJson, null);
+    }
+
+    private String disagreeingLegsQuery(String fusionJson, String weightsJson) {
+        String byRank = "{\"function_score\":{\"query\":{\"match_all\":{}},\"field_value_factor\":{\"field\":\""
+            + RANK_FIELD
+            + "\",\"modifier\":\"none\",\"missing\":1}}}";
+        String byReciprocalRank = "{\"function_score\":{\"query\":{\"match_all\":{}},\"field_value_factor\":{\"field\":\""
+            + RANK_FIELD
+            + "\",\"modifier\":\"reciprocal\",\"missing\":1}}}";
+        String weights = weightsJson == null ? "" : "\"weights\":" + weightsJson + ",";
+        String fusion = fusionJson == null ? "" : "\"fusion\":" + fusionJson + ",";
+        return "{\"hybrid\":{" + weights + fusion + "\"queries\":[" + byRank + "," + byReciprocalRank + "]}}";
+    }
+
+    private List<String> idsAndScores(List<Map<String, Object>> hits) {
+        List<String> pairs = new ArrayList<>();
+        for (Map<String, Object> hit : hits) {
+            pairs.add(hit.get("_id") + "=" + hit.get("_score"));
+        }
+        return pairs;
+    }
+
+    /**
      * A {@code weights} list whose <em>elements</em> are not numbers. The type check one level up only sees whether the
      * value is a list, so this reaches the element read — where an unchecked cast would answer a malformed request with an
      * HTTP 500 instead of a validation error. Asserted on the status code, not only the message, because that is the whole
@@ -1428,6 +1780,92 @@ public class HybridQueryFusedModeIT extends BaseNeuralSearchIT {
             );
             assertTrue(e.getMessage(), e.getMessage().contains("parameter [weights] must be a collection of numbers"));
         }
+    }
+
+    /**
+     * The typo that silently re-ranks: {@code parameters: {weight: [...]}} is plainly meant to be weighted, and before the
+     * guard fused mode read only {@code weights}, so this clause fused <em>unweighted</em> at HTTP 200 — the user asked for
+     * one ranking and got another, with nothing in the response saying so. Classic refuses the same clause at pipeline
+     * creation ("supported parameters are [weights]"); fused mode now refuses it at the request, naming the key.
+     *
+     * <p>The second half pins that the correctly spelled request on the same index is still served, so the refusal is a
+     * refusal of the unknown key and not of weighted fusion.
+     */
+    @SneakyThrows
+    public void testFusedMode_whenInlineCombinationParameterUnknown_thenRejectedWithValidationError() {
+        if (indexExists(INDEX_NO_PIPELINE) == false) {
+            createIndex(INDEX_NO_PIPELINE, indexConfigWithoutPipeline());
+            addFourDocs(INDEX_NO_PIPELINE);
+        }
+        for (String combination : List.of("arithmetic_mean", "rrf")) {
+            HybridQueryBuilder typo = new HybridQueryBuilder().fusion(
+                Map.of("combination", Map.of("technique", combination, "parameters", Map.of("weight", List.of(0.2, 0.8))))
+            );
+            typo.add(new MatchQueryBuilder(TEXT_FIELD, "hello"));
+            typo.add(new TermQueryBuilder(TEXT_FIELD, "place"));
+
+            ResponseException e = expectThrows(ResponseException.class, () -> search(INDEX_NO_PIPELINE, typo, 10));
+            assertEquals(
+                combination + ": an unknown combination parameter must be refused as a bad request, not fused without it",
+                RestStatus.BAD_REQUEST.getStatus(),
+                e.getResponse().getStatusLine().getStatusCode()
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("[combination.parameters] [weight] not supported"));
+            assertTrue(e.getMessage(), e.getMessage().contains("supported parameters are [weights]"));
+
+            HybridQueryBuilder spelledRight = new HybridQueryBuilder().fusion(
+                Map.of("combination", Map.of("technique", combination, "parameters", Map.of("weights", List.of(0.2, 0.8))))
+            );
+            spelledRight.add(new MatchQueryBuilder(TEXT_FIELD, "hello"));
+            spelledRight.add(new TermQueryBuilder(TEXT_FIELD, "place"));
+            assertEquals(combination, 3, getHitCount(search(INDEX_NO_PIPELINE, spelledRight, 10)));
+        }
+    }
+
+    /**
+     * The other place a {@code weights} lands by mistake: on the {@code combination} clause itself, beside
+     * {@code technique}, rather than under {@code parameters} — the shape the first draft of the fused-mode docs sample
+     * used. The readers took the keys they knew and left this one unread, so the request fused unweighted at HTTP 200.
+     * Refused now, naming the key and the keys the clause does take; the same {@code weights} under {@code parameters}
+     * is served.
+     */
+    @SneakyThrows
+    public void testFusedMode_whenInlineClauseKeyUnknown_thenRejectedWithValidationError() {
+        if (indexExists(INDEX_NO_PIPELINE) == false) {
+            createIndex(INDEX_NO_PIPELINE, indexConfigWithoutPipeline());
+            addFourDocs(INDEX_NO_PIPELINE);
+        }
+        HybridQueryBuilder weightsOnClause = new HybridQueryBuilder().fusion(
+            Map.of(
+                "normalization",
+                Map.of("technique", "min_max"),
+                "combination",
+                Map.of("technique", "arithmetic_mean", "weights", List.of(0.2, 0.8))
+            )
+        );
+        weightsOnClause.add(new MatchQueryBuilder(TEXT_FIELD, "hello"));
+        weightsOnClause.add(new TermQueryBuilder(TEXT_FIELD, "place"));
+
+        ResponseException e = expectThrows(ResponseException.class, () -> search(INDEX_NO_PIPELINE, weightsOnClause, 10));
+        assertEquals(
+            "a key the clause does not take must be refused as a bad request, not left unread",
+            RestStatus.BAD_REQUEST.getStatus(),
+            e.getResponse().getStatusLine().getStatusCode()
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("[combination] contains unknown key [weights]"));
+        assertTrue(e.getMessage(), e.getMessage().contains("supported keys are [parameters, technique]"));
+
+        HybridQueryBuilder weightsUnderParameters = new HybridQueryBuilder().fusion(
+            Map.of(
+                "normalization",
+                Map.of("technique", "min_max"),
+                "combination",
+                Map.of("technique", "arithmetic_mean", "parameters", Map.of("weights", List.of(0.2, 0.8)))
+            )
+        );
+        weightsUnderParameters.add(new MatchQueryBuilder(TEXT_FIELD, "hello"));
+        weightsUnderParameters.add(new TermQueryBuilder(TEXT_FIELD, "place"));
+        assertEquals(3, getHitCount(search(INDEX_NO_PIPELINE, weightsUnderParameters, 10)));
     }
 
     /**
@@ -1472,9 +1910,12 @@ public class HybridQueryFusedModeIT extends BaseNeuralSearchIT {
      * block instead of quietly answering it some other way — and the error has to name the setting, since nothing else in
      * the response would tell a user why a documented query stopped working.
      *
-     * <p>The second half is the scope check: the same two legs without the {@code fusion} block are classic hybrid, which
-     * this setting has nothing to do with, and must still be served. That is also why the refusal is a refusal rather than
-     * a downgrade — dropping the block would have answered 200 from this very path, with un-normalized scores.
+     * <p>The second half is the scope check: the same two legs without the {@code fusion} block are classic hybrid, and must
+     * still be served. With the switch off, a classic hybrid that no search pipeline normalizes runs classic and
+     * unnormalized, as before fused mode existed — a downgrade, because that request wrote no fusion; once the switch is back
+     * on, it runs in fused mode with the default techniques. Only a request that wrote {@code fusion} is refused, which is
+     * why the refusal is a refusal rather than a downgrade: dropping the block would have answered 200 from this very path,
+     * with un-normalized scores.
      *
      * <p>Reset in a {@code finally}: the setting is persistent and {@link #cleanUp()} does not reset cluster settings,
      * so a leak here would refuse every fused query in every later suite of the run.
@@ -1501,9 +1942,10 @@ public class HybridQueryFusedModeIT extends BaseNeuralSearchIT {
             int classicHits = getHitCount(search(INDEX_NO_PIPELINE, classic, 10));
             // And this is what a downgrade would have answered: served at HTTP 200, but nothing like the fused result.
             // This index carries its whole fusion config in the query body, so classic hybrid here has no normalization
-            // processor to reduce with and reports the legs' raw concatenated candidate set instead of the three documents
-            // fused mode ranks. Asserted as a difference rather than an exact count because the number is classic hybrid's
-            // un-normalized behaviour, not anything this change defines.
+            // processor to reduce with; with fused mode switched off it cannot run with the default fusion either, so it
+            // reports the legs' raw concatenated candidate set instead of the three documents fused mode ranks. Asserted as
+            // a difference rather than an exact count because the number is classic hybrid's un-normalized behaviour, not
+            // anything this change defines.
             assertNotEquals("dropping the fusion block does not answer what fused mode answers", 3, classicHits);
         } finally {
             resetFusedMode();
@@ -1512,5 +1954,11 @@ public class HybridQueryFusedModeIT extends BaseNeuralSearchIT {
         // And back on the default without a restart, which is the point of a dynamic setting: the same query the cluster
         // just refused now fans out.
         assertEquals(3, getHitCount(search(INDEX_NO_PIPELINE, fusedTwoLegInlineConfigQuery(), 10)));
+        // With fused mode on again, the classic query that has no pipeline to combine its scores runs in fused mode with the
+        // default techniques (DefaultFusion), so it answers the same three documents.
+        HybridQueryBuilder classicAgain = new HybridQueryBuilder();
+        classicAgain.add(new MatchQueryBuilder(TEXT_FIELD, "hello"));
+        classicAgain.add(new TermQueryBuilder(TEXT_FIELD, "place"));
+        assertEquals(3, getHitCount(search(INDEX_NO_PIPELINE, classicAgain, 10)));
     }
 }
