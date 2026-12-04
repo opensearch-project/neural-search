@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.lucene.search.FieldDoc;
@@ -1225,18 +1226,31 @@ public class NormalizationProcessorWorkflowTests extends OpenSearchTestCase {
         );
     }
 
-    @SuppressWarnings("unchecked")
     public void testExplain_whenExplainIsEnabled_thenScoresAndOrderMatchRequestWithoutExplain() {
+        assertExplainDoesNotChangeScoresAndOrder("score sort", NormalizationProcessorWorkflowTests::twoSubQueryShardResults, true);
+        // hits of a field sort carry no score (NaN), so only the order and the explanation's own arithmetic are compared
+        assertExplainDoesNotChangeScoresAndOrder(
+            "field sort",
+            NormalizationProcessorWorkflowTests::twoSubQueryFieldSortedShardResults,
+            false
+        );
+    }
+
+    private static void assertExplainDoesNotChangeScoresAndOrder(
+        final String sortName,
+        final Supplier<List<QuerySearchResult>> shardResults,
+        final boolean hitsCarryScores
+    ) {
         for (ScoreNormalizationTechnique technique : allNormalizationTechniques()) {
-            List<QuerySearchResult> withoutExplain = twoSubQueryShardResults();
+            List<QuerySearchResult> withoutExplain = shardResults.get();
             executeWithExplain(withoutExplain, technique, false, null);
-            List<QuerySearchResult> withExplain = twoSubQueryShardResults();
+            List<QuerySearchResult> withExplain = shardResults.get();
             PipelineProcessingContext pipelineProcessingContext = new PipelineProcessingContext();
             executeWithExplain(withExplain, technique, true, pipelineProcessingContext);
 
             ScoreDoc[] expected = withoutExplain.get(0).topDocs().topDocs.scoreDocs;
             ScoreDoc[] actual = withExplain.get(0).topDocs().topDocs.scoreDocs;
-            String name = technique.techniqueName();
+            String name = sortName + ", " + technique.techniqueName();
             assertEquals(name, expected.length, actual.length);
             for (int i = 0; i < expected.length; i++) {
                 assertEquals(name + " doc at position " + i, expected[i].doc, actual[i].doc);
@@ -1244,13 +1258,11 @@ public class NormalizationProcessorWorkflowTests extends OpenSearchTestCase {
             }
 
             // the top node of every explanation is the score the response ships
-            ExplanationPayload explanationPayload = (ExplanationPayload) pipelineProcessingContext.getAttribute(EXPLANATION_RESPONSE_KEY);
-            Map<SearchShard, List<CombinedExplanationDetails>> explanationsPerShard = (Map<
-                SearchShard,
-                List<CombinedExplanationDetails>>) explanationPayload.getExplainPayload()
-                    .get(ExplanationPayload.PayloadType.NORMALIZATION_PROCESSOR);
+            List<CombinedExplanationDetails> explanations = explanationsOfTheOnlyExplainedShard(pipelineProcessingContext);
+            // the response processor pairs explanations with a shard's hits by position
+            assertEquals(name, Arrays.stream(actual).map(scoreDoc -> scoreDoc.doc).toList(), explainedDocIds(explanations));
             Map<Integer, Float> explainedScores = new HashMap<>();
-            for (CombinedExplanationDetails details : explanationsPerShard.values().iterator().next()) {
+            for (CombinedExplanationDetails details : explanations) {
                 float combinedScore = details.getCombinationExplanations().getScoreDetails().get(0).getKey();
                 explainedScores.put(details.getCombinationExplanations().getDocId(), combinedScore);
                 // the normalization children are the scores normalizeScores produced, so arithmetic_mean over the two
@@ -1266,9 +1278,84 @@ public class NormalizationProcessorWorkflowTests extends OpenSearchTestCase {
                 );
             }
             for (ScoreDoc scoreDoc : actual) {
-                assertEquals(name + " explained score of doc " + scoreDoc.doc, scoreDoc.score, explainedScores.get(scoreDoc.doc), 0.0f);
+                if (hitsCarryScores) {
+                    assertEquals(name + " explained score of doc " + scoreDoc.doc, scoreDoc.score, explainedScores.get(scoreDoc.doc), 0.0f);
+                } else {
+                    assertTrue(name + " score of doc " + scoreDoc.doc, Float.isNaN(scoreDoc.score));
+                }
             }
         }
+    }
+
+    public void testExplain_whenMinScoreIsNotSet_thenEveryDocumentIsExplained() {
+        List<QuerySearchResult> querySearchResults = twoSubQueryShardResults();
+        PipelineProcessingContext pipelineProcessingContext = new PipelineProcessingContext();
+        executeWithExplain(querySearchResults, ScoreNormalizationFactory.DEFAULT_METHOD, true, pipelineProcessingContext, null);
+
+        List<CombinedExplanationDetails> explanations = explanationsOfTheOnlyExplainedShard(pipelineProcessingContext);
+        assertEquals(List.of(1, 3, 0, 2, 4, 5, 6), explainedDocIds(explanations));
+        assertEquals(hitDocIds(querySearchResults.get(0)), explainedDocIds(explanations));
+        for (CombinedExplanationDetails details : explanations) {
+            assertFalse(combinationDescription(details), combinationDescription(details).contains("min_score"));
+        }
+    }
+
+    public void testExplain_whenMinScoreIsSet_thenOnlyDocumentsAtOrAboveItAreExplained() {
+        List<QuerySearchResult> querySearchResults = twoSubQueryShardResults();
+        PipelineProcessingContext pipelineProcessingContext = new PipelineProcessingContext();
+        executeWithExplain(querySearchResults, ScoreNormalizationFactory.DEFAULT_METHOD, true, pipelineProcessingContext, 0.5f);
+
+        // min_max and arithmetic_mean: doc 1 = 0.875, doc 3 = 0.534, doc 0 = 0.5, every other document is below 0.5
+        List<CombinedExplanationDetails> explanations = explanationsOfTheOnlyExplainedShard(pipelineProcessingContext);
+        assertEquals(List.of(1, 3, 0), explainedDocIds(explanations));
+        assertEquals(hitDocIds(querySearchResults.get(0)), explainedDocIds(explanations));
+        for (CombinedExplanationDetails details : explanations) {
+            assertTrue(combinationDescription(details), combinationDescription(details).contains("[filtered by min_score: 0.5000]"));
+            assertTrue(details.getCombinationExplanations().getScoreDetails().get(0).getKey() >= 0.5f);
+        }
+    }
+
+    public void testExplain_whenFirstShardResultIsNullInstanceAndSortIsByField_thenExplanationsFollowTheFieldSort() {
+        QuerySearchResult nullInstanceResult = QuerySearchResult.nullInstance();
+        nullInstanceResult.setSearchShardTarget(
+            new SearchShardTarget("node", new ShardId("index", "index-uuid", 1), null, OriginalIndices.NONE)
+        );
+        nullInstanceResult.setShardIndex(1);
+        QuerySearchResult fieldSortedResult = twoSubQueryFieldSortedShardResults().get(0);
+        List<QuerySearchResult> querySearchResults = new ArrayList<>(List.of(nullInstanceResult, fieldSortedResult));
+        PipelineProcessingContext pipelineProcessingContext = new PipelineProcessingContext();
+        // min_score does not apply to a field sort; with a sort read from the null-instance shard it would filter the explanations
+        executeWithExplain(querySearchResults, ScoreNormalizationFactory.DEFAULT_METHOD, true, pipelineProcessingContext, 0.5f);
+
+        List<CombinedExplanationDetails> explanations = explanationsOfTheOnlyExplainedShard(pipelineProcessingContext);
+        // price ascending: doc 6 is the cheapest, doc 0 the most expensive
+        assertEquals(List.of(6, 5, 4, 3, 2, 1, 0), explainedDocIds(explanations));
+        assertEquals(hitDocIds(fieldSortedResult), explainedDocIds(explanations));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<CombinedExplanationDetails> explanationsOfTheOnlyExplainedShard(
+        final PipelineProcessingContext pipelineProcessingContext
+    ) {
+        ExplanationPayload explanationPayload = (ExplanationPayload) pipelineProcessingContext.getAttribute(EXPLANATION_RESPONSE_KEY);
+        Map<SearchShard, List<CombinedExplanationDetails>> explanationsPerShard = (Map<
+            SearchShard,
+            List<CombinedExplanationDetails>>) explanationPayload.getExplainPayload()
+                .get(ExplanationPayload.PayloadType.NORMALIZATION_PROCESSOR);
+        assertEquals(1, explanationsPerShard.size());
+        return explanationsPerShard.values().iterator().next();
+    }
+
+    private static List<Integer> explainedDocIds(final List<CombinedExplanationDetails> explanations) {
+        return explanations.stream().map(details -> details.getCombinationExplanations().getDocId()).toList();
+    }
+
+    private static List<Integer> hitDocIds(final QuerySearchResult querySearchResult) {
+        return Arrays.stream(querySearchResult.topDocs().topDocs.scoreDocs).map(scoreDoc -> scoreDoc.doc).toList();
+    }
+
+    private static String combinationDescription(final CombinedExplanationDetails details) {
+        return details.getCombinationExplanations().getScoreDetails().get(0).getValue();
     }
 
     private static List<ScoreNormalizationTechnique> allNormalizationTechniques() {
@@ -1309,20 +1396,70 @@ public class NormalizationProcessorWorkflowTests extends OpenSearchTestCase {
         return List.of(querySearchResult);
     }
 
+    // the documents and scores of twoSubQueryShardResults, sorted by price ascending; the price of doc N is 6 - N
+    private static List<QuerySearchResult> twoSubQueryFieldSortedShardResults() {
+        Object[] delimiterFields = new Object[] { 0 };
+        FieldDoc[] fieldDocs = new FieldDoc[] {
+            createFieldDocStartStopElementForHybridSearchResults(0, delimiterFields),
+            createFieldDocDelimiterElementForHybridSearchResults(0, delimiterFields),
+            new FieldDoc(5, 0.1f, new Object[] { 1 }),
+            new FieldDoc(4, 0.3f, new Object[] { 2 }),
+            new FieldDoc(3, 0.4f, new Object[] { 3 }),
+            new FieldDoc(2, 0.5f, new Object[] { 4 }),
+            new FieldDoc(1, 0.7f, new Object[] { 5 }),
+            new FieldDoc(0, 0.9f, new Object[] { 6 }),
+            createFieldDocDelimiterElementForHybridSearchResults(0, delimiterFields),
+            new FieldDoc(6, 0.15f, new Object[] { 0 }),
+            new FieldDoc(5, 0.2f, new Object[] { 1 }),
+            new FieldDoc(3, 0.6f, new Object[] { 3 }),
+            new FieldDoc(1, 0.8f, new Object[] { 5 }),
+            createFieldDocStartStopElementForHybridSearchResults(0, delimiterFields) };
+        QuerySearchResult querySearchResult = new QuerySearchResult();
+        querySearchResult.topDocs(
+            new TopDocsAndMaxScore(
+                new TopFieldDocs(
+                    new TotalHits(7, TotalHits.Relation.EQUAL_TO),
+                    fieldDocs,
+                    new SortField[] { new SortField("price", SortField.Type.INT) }
+                ),
+                0.9f
+            ),
+            new DocValueFormat[] { DocValueFormat.RAW }
+        );
+        querySearchResult.setSearchShardTarget(
+            new SearchShardTarget("node", new ShardId("index", "index-uuid", 0), null, OriginalIndices.NONE)
+        );
+        querySearchResult.setShardIndex(0);
+        return List.of(querySearchResult);
+    }
+
     private static void executeWithExplain(
         final List<QuerySearchResult> querySearchResults,
         final ScoreNormalizationTechnique normalizationTechnique,
         final boolean explain,
         final PipelineProcessingContext pipelineProcessingContext
     ) {
+        executeWithExplain(querySearchResults, normalizationTechnique, explain, pipelineProcessingContext, null);
+    }
+
+    private static void executeWithExplain(
+        final List<QuerySearchResult> querySearchResults,
+        final ScoreNormalizationTechnique normalizationTechnique,
+        final boolean explain,
+        final PipelineProcessingContext pipelineProcessingContext,
+        final Float minScore
+    ) {
         SearchPhaseContext searchPhaseContext = mock(SearchPhaseContext.class);
         SearchRequest searchRequest = mock(SearchRequest.class);
         SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder();
         searchSourceBuilder.from(0);
         searchSourceBuilder.explain(explain);
+        if (minScore != null) {
+            searchSourceBuilder.minScore(minScore);
+        }
         when(searchPhaseContext.getRequest()).thenReturn(searchRequest);
         when(searchRequest.source()).thenReturn(searchSourceBuilder);
-        when(searchPhaseContext.getNumShards()).thenReturn(1);
+        when(searchPhaseContext.getNumShards()).thenReturn(querySearchResults.size());
 
         new NormalizationProcessorWorkflow(new ScoreNormalizer(), new ScoreCombiner()).execute(
             NormalizationProcessorWorkflowExecuteRequest.builder()

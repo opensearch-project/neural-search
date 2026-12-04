@@ -86,9 +86,13 @@ public class NormalizationProcessorWorkflow {
         List<CompoundTopDocs> queryTopDocs = getQueryTopDocs(querySearchResults);
 
         boolean isSingleShard = getIsSingleShard(request);
+        // explanations are handed to the response processor through the pipeline context
+        boolean isExplainEnabled = request.isExplain() && Objects.nonNull(request.getPipelineProcessingContext());
 
         // explain normalization on the raw scores, before normalizeScores replaces them
-        Map<DocIdAtSearchShard, ExplanationDetails> normalizationExplain = explainNormalization(request, queryTopDocs, isSingleShard);
+        Map<DocIdAtSearchShard, ExplanationDetails> normalizationExplain = isExplainEnabled
+            ? explainNormalization(request, queryTopDocs, isSingleShard)
+            : Map.of();
 
         // Data transfer object for score normalization used to pass nullable rankConstant which is only used in RRF
         NormalizeScoresDTO normalizeScoresDTO = NormalizeScoresDTO.builder()
@@ -104,7 +108,9 @@ public class NormalizationProcessorWorkflow {
         Sort sort = evaluateSortCriteria(querySearchResults, queryTopDocs);
 
         // explain combination on the normalized scores, the ones combineScores reads
-        explainCombination(request, queryTopDocs, normalizationExplain, sort, minScore);
+        if (isExplainEnabled) {
+            explainCombination(request, queryTopDocs, normalizationExplain, sort, minScore);
+        }
 
         CombineScoresDto combineScoresDTO = CombineScoresDto.builder()
             .queryTopDocs(queryTopDocs)
@@ -213,17 +219,15 @@ public class NormalizationProcessorWorkflow {
 
     /**
      * Explains the normalization of the raw sub-query scores. Runs before normalizeScores: explain reads scoreDoc.score and
-     * leaves it unchanged, so on already normalized scores it would explain a second normalization.
-     * @return normalization explanations per document, or null when there is nothing to explain
+     * leaves it unchanged, so on already normalized scores it would explain a second normalization. Called only when
+     * explain is enabled.
+     * @return normalization explanations per document, never null
      */
     private Map<DocIdAtSearchShard, ExplanationDetails> explainNormalization(
         final NormalizationProcessorWorkflowExecuteRequest request,
         final List<CompoundTopDocs> queryTopDocs,
         final boolean isSingleShard
     ) {
-        if (request.isExplain() == false || Objects.isNull(request.getPipelineProcessingContext())) {
-            return null;
-        }
         ExplainDTO explainDTO = ExplainDTO.builder()
             .queryTopDocs(queryTopDocs)
             .explainableTechnique(request.getNormalizationTechnique())
@@ -235,7 +239,7 @@ public class NormalizationProcessorWorkflow {
     /**
      * Collects explanations from the combination technique on the normalized scores, pairs them with the normalization
      * explanations and saves them into pipeline context. Later that information will be read by the response processor to
-     * add it to search response
+     * add it to search response. Called only when explain is enabled, so the pipeline context is not null.
      */
     private void explainCombination(
         final NormalizationProcessorWorkflowExecuteRequest request,
@@ -244,10 +248,6 @@ public class NormalizationProcessorWorkflow {
         final Sort sort,
         final Float minScore
     ) {
-        // explainNormalization returns null exactly when explain is disabled or there is no pipeline context
-        if (Objects.isNull(normalizationExplain)) {
-            return;
-        }
         // build final result object with all explain related information
         Map<SearchShard, List<ExplanationDetails>> combinationExplain = scoreCombiner.explain(
             queryTopDocs,

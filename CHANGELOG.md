@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
 
 ### Bug Fixes
+* [Hybrid Query] Fix `explain: true` on a field-sorted hybrid query ordering the explanations by score, and filtering them by `min_score`, when the first shard result is empty: the explain step now uses the sort of the combination step ([#2114](https://github.com/opensearch-project/neural-search/pull/2114))
 * [Hybrid Query] Fix `explain: true` changing the `_score` values and, for `z_score`, the hit order of a classic hybrid query: scores are now normalized once, and the explanation's top node matches its children ([#2104](https://github.com/opensearch-project/neural-search/pull/2104))
 * [Hybrid Query] Point the `sort: [_score, <field>]` without `collapse` version gate at the release that ships it, so a rolling upgrade no longer accepts the shape while a node that cannot order such a page is still in the cluster ([#2103](https://github.com/opensearch-project/neural-search/pull/2103))
 * [Hybrid Query] Fix concurrent segment search changing hybrid query results: each shard now keeps at most `pagination_depth` (or `size`) hits per sub-query. Score-ordered, field-sorted and default-mode `collapse` results no longer depend on the segment layout, `rescore` runs once per shard, single-shard requests fetch only the kept hits, and pages beyond `pagination_depth` return "Reached end of result"; distinct-groups collapse not affected ([#2093](https://github.com/opensearch-project/neural-search/pull/2093))
@@ -30,4 +31,3 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Maintenance
 
 ### Refactoring
-* [Hybrid Query] Rename the workflow's combination explain step to `explainCombination` and evaluate the sort once ([#2114](https://github.com/opensearch-project/neural-search/pull/2114))
