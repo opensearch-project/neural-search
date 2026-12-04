@@ -20,6 +20,7 @@ import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
 import org.opensearch.common.lucene.search.function.ScriptScoreQuery;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
 import org.opensearch.neuralsearch.query.HybridQuery;
 import org.opensearch.search.aggregations.AggregationProcessor;
 import org.opensearch.search.internal.ContextIndexSearcher;
@@ -31,6 +32,7 @@ import org.opensearch.search.query.QueryPhaseSearcherWrapper;
 import lombok.extern.log4j.Log4j2;
 
 import static org.opensearch.neuralsearch.util.HybridQueryUtil.extractHybridQuery;
+import static org.opensearch.neuralsearch.util.HybridQueryUtil.HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE;
 import static org.opensearch.neuralsearch.util.HybridQueryUtil.isHybridQuery;
 import static org.opensearch.neuralsearch.util.HybridQueryUtil.validateHybridQuery;
 import static org.opensearch.neuralsearch.util.HybridQueryUtil.validateHybridQuerySearchType;
@@ -109,11 +111,7 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
         // Only check for nested hybrid if the query is a compound type that could contain one.
         // Simple leaf queries (term, match, etc.) cannot contain hybrid queries.
         if (isCompoundQuery(query) && containsHybridQuery(query, getMaxDepthLimit(searchContext))) {
-            throw new IllegalArgumentException(
-                "hybrid query must be a top level query and cannot be wrapped into other queries."
-                    + " To use scoring wrapper queries (function_score, script_score, etc.) with hybrid sub-queries,"
-                    + " replace the hybrid clause with a bool query using should clauses containing the same sub-queries"
-            );
+            throw new IllegalArgumentException(HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE);
         }
         return query;
     }
@@ -125,15 +123,18 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
         return query instanceof BooleanQuery
             || query instanceof DisjunctionMaxQuery
             || query instanceof FunctionScoreQuery
+            || query instanceof org.apache.lucene.queries.function.FunctionScoreQuery
             || query instanceof ConstantScoreQuery
             || query instanceof BoostQuery
-            || query instanceof ScriptScoreQuery;
+            || query instanceof ScriptScoreQuery
+            || query instanceof OpenSearchToParentBlockJoinQuery;
     }
 
     /**
      * Recursively check if a query tree contains a HybridQuery at any depth.
      * Traverses all compound query types uniformly: BooleanQuery, DisjunctionMaxQuery,
-     * FunctionScoreQuery, ConstantScoreQuery, BoostQuery, and ScriptScoreQuery.
+     * both FunctionScoreQuery implementations, ConstantScoreQuery, BoostQuery, ScriptScoreQuery,
+     * and OpenSearchToParentBlockJoinQuery.
      */
     private boolean containsHybridQuery(final Query query, final int depth) {
         if (query instanceof HybridQuery) {
@@ -158,10 +159,14 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
             }
         } else if (query instanceof FunctionScoreQuery functionScoreQuery) {
             return containsHybridQuery(functionScoreQuery.getSubQuery(), depth - 1);
+        } else if (query instanceof org.apache.lucene.queries.function.FunctionScoreQuery functionScoreQuery) {
+            return containsHybridQuery(functionScoreQuery.getWrappedQuery(), depth - 1);
         } else if (query instanceof ConstantScoreQuery constantScoreQuery) {
             return containsHybridQuery(constantScoreQuery.getQuery(), depth - 1);
         } else if (query instanceof BoostQuery boostQuery) {
             return containsHybridQuery(boostQuery.getQuery(), depth - 1);
+        } else if (query instanceof OpenSearchToParentBlockJoinQuery blockJoinQuery) {
+            return containsHybridQuery(blockJoinQuery.getChildQuery(), depth - 1);
         } else if (query instanceof ScriptScoreQuery) {
             // ScriptScoreQuery has no public getter for its inner query, use QueryVisitor
             AtomicBoolean found = new AtomicBoolean(false);
