@@ -142,6 +142,72 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         verify(listener).onFailure(any(IllegalArgumentException.class));
     }
 
+    public void testApply_whenCollapseInnerHitsExpansionWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        BoolQueryBuilder groupQuery = QueryBuilders.boolQuery().must(hybridQuery).filter(new MatchQueryBuilder("group", "one"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(groupQuery));
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    public void testApply_whenBoolWrapsClassicHybridWithoutGroupConstraint_thenFails() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.boolQuery().must(hybridQuery))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener).onFailure(any(IllegalArgumentException.class));
+        verify(chain, never()).proceed(any(), any(), any(), any());
+    }
+
+    public void testApply_whenBoostingNegativeContainsClassicHybrid_thenFails() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.boostingQuery(new MatchAllQueryBuilder(), hybridQuery).negativeBoost(0.5f))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        ArgumentCaptor<Exception> failure = ArgumentCaptor.forClass(Exception.class);
+        verify(listener).onFailure(failure.capture());
+        assertThat(failure.getValue().getMessage(), containsString("hybrid query must be a top level query"));
+        verify(chain, never()).proceed(any(), any(), any(), any());
+    }
+
+    public void testApply_whenBoostingNegativeContainsFusedHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        hybridQuery.fusion(Map.of());
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.boostingQuery(new MatchAllQueryBuilder(), hybridQuery).negativeBoost(0.5f))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
     /**
      * Wire NeuralSearchClusterUtil to a current-version cluster with fused mode on, holding the given pipelines (id to the one
      * phase-results processor each declares), and one index, {@code test_index}, without a default pipeline.

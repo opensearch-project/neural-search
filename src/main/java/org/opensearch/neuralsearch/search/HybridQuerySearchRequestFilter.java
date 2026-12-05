@@ -23,6 +23,7 @@ import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.core.action.ActionResponse;
+import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilderVisitor;
 import org.opensearch.neuralsearch.query.DefaultFusion;
@@ -40,8 +41,8 @@ import org.opensearch.tasks.Task;
 import lombok.extern.log4j.Log4j2;
 
 /**
- * An ActionFilter that automatically disables batched reduction for hybrid queries, and attaches per-leg profiling to
- * fused hybrids.
+ * An ActionFilter that rejects wrapped classic hybrid queries, automatically disables batched reduction for supported
+ * top-level classic hybrid queries, and attaches per-leg profiling to fused hybrids.
  *
  * This filter intercepts all search requests and checks if they contain a hybrid query.
  * If a hybrid query is detected with search_type=dfs_query_then_fetch, the request is rejected.
@@ -109,6 +110,11 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
             SearchRequest searchRequest = DefaultFusion.applyTo((SearchRequest) request);
             if (searchRequest != request) {
                 request = (Request) searchRequest;
+            }
+
+            if (containsWrappedClassicHybridQuery(searchRequest)) {
+                listener.onFailure(new IllegalArgumentException(HybridQueryUtil.HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE));
+                return;
             }
 
             // These workarounds apply to CLASSIC hybrid only. Resolver (fused) mode self-erases at the coordinator into
@@ -496,6 +502,68 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
             }
             if (queryBuilder instanceof HybridQueryBuilder && Objects.nonNull(((HybridQueryBuilder) queryBuilder).fusion())) {
                 found.add((HybridQueryBuilder) queryBuilder);
+                return;
+            }
+            queryBuilder.visit(this);
+            QueryBuilder neuralKnnFilter = HybridQueryBuilder.neuralKnnFilter(queryBuilder);
+            if (Objects.nonNull(neuralKnnFilter)) {
+                accept(neuralKnnFilter);
+            }
+        }
+
+        @Override
+        public QueryBuilderVisitor getChildVisitor(final BooleanClause.Occur occur) {
+            return this;
+        }
+    }
+
+    /**
+     * Find a classic hybrid below another query builder before conversion to Lucene queries. This catches branches that
+     * Lucene wrappers do not expose, notably the negative branch of a boosting query.
+     */
+    private boolean containsWrappedClassicHybridQuery(final SearchRequest searchRequest) {
+        if (Objects.isNull(searchRequest.source()) || Objects.isNull(searchRequest.source().query())) {
+            return false;
+        }
+        QueryBuilder query = searchRequest.source().query();
+        if (query instanceof HybridQueryBuilder || isCollapseInnerHitsExpansionShape(query)) {
+            return false;
+        }
+        WrappedClassicHybridFinder finder = new WrappedClassicHybridFinder();
+        finder.accept(query);
+        return finder.found;
+    }
+
+    /**
+     * Core expands collapse inner hits through an internal bool query containing the original hybrid in {@code must}
+     * and one group constraint in {@code filter} or {@code must_not}. The shard searcher already recognizes and safely
+     * transforms this shape. Letting the generic wrapped-query check reject it would break supported collapse requests.
+     */
+    private boolean isCollapseInnerHitsExpansionShape(final QueryBuilder query) {
+        if ((query instanceof BoolQueryBuilder) == false) {
+            return false;
+        }
+        BoolQueryBuilder boolQuery = (BoolQueryBuilder) query;
+        if (boolQuery.must().size() != 1
+            || boolQuery.should().isEmpty() == false
+            || boolQuery.filter().size() + boolQuery.mustNot().size() != 1) {
+            return false;
+        }
+        QueryBuilder mustQuery = boolQuery.must().getFirst();
+        return mustQuery instanceof HybridQueryBuilder hybridQueryBuilder && Objects.isNull(hybridQueryBuilder.fusion());
+    }
+
+    private static final class WrappedClassicHybridFinder implements QueryBuilderVisitor {
+        private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
+        private boolean found;
+
+        @Override
+        public void accept(final QueryBuilder queryBuilder) {
+            if (found || entered.add(queryBuilder) == false) {
+                return;
+            }
+            if (queryBuilder instanceof HybridQueryBuilder hybridQueryBuilder && Objects.isNull(hybridQueryBuilder.fusion())) {
+                found = true;
                 return;
             }
             queryBuilder.visit(this);

@@ -40,6 +40,10 @@ import java.util.stream.IntStream;
 public class HybridQueryUtil {
     public static final String HYBRID_QUERY_DFS_SEARCH_TYPE_NOT_SUPPORTED_MESSAGE =
         "hybrid query does not support search_type [dfs_query_then_fetch]";
+    public static final String HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE =
+        "hybrid query must be a top level query and cannot be wrapped into other queries."
+            + " To use scoring wrapper queries (function_score, script_score, etc.) with hybrid sub-queries,"
+            + " replace the hybrid clause with a bool query using should clauses containing the same sub-queries";
 
     /**
      * Top-level {@code hybrid.weights} of a classic hybrid request: the request's query is a {@link HybridQueryBuilder}

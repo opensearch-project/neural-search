@@ -23,6 +23,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
@@ -2378,6 +2379,17 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
 
     @SneakyThrows
     public void testSearchWith_whenHybridNestedInBoostQuery_thenFail() {
+        assertWrappedHybridQueryFails(hybridQuery -> new BoostQuery(hybridQuery, 2.0f));
+    }
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridNestedInBoostingQuery_thenFail() {
+        assertWrappedHybridQueryFails(
+            hybridQuery -> org.apache.lucene.queries.function.FunctionScoreQuery.boostByQuery(hybridQuery, new MatchNoDocsQuery(), 0.5f)
+        );
+    }
+
+    private void assertWrappedHybridQueryFails(final Function<Query, Query> wrapper) throws IOException {
         HybridQueryPhaseSearcher hybridQueryPhaseSearcher = new HybridQueryPhaseSearcher();
         QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
         when(mockQueryShardContext.index()).thenReturn(dummyIndex);
@@ -2431,13 +2443,11 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         boolean hasFilterCollector = randomBoolean();
         boolean hasTimeout = randomBoolean();
 
-        // BoostQuery(hybrid) — Lucene-level wrapper created when boost != 1.0
         HybridQueryBuilder queryBuilder = new HybridQueryBuilder();
         queryBuilder.add(QueryBuilders.termQuery(TEXT_FIELD_NAME, QUERY_TEXT1));
         queryBuilder.add(QueryBuilders.termQuery(TEXT_FIELD_NAME, QUERY_TEXT2));
         queryBuilder.paginationDepth(10);
-        Query hybridQuery = queryBuilder.toQuery(mockQueryShardContext);
-        Query query = new BoostQuery(hybridQuery, 2.0f);
+        Query query = wrapper.apply(queryBuilder.toQuery(mockQueryShardContext));
         when(searchContext.query()).thenReturn(query);
 
         IllegalArgumentException exception = expectThrows(
