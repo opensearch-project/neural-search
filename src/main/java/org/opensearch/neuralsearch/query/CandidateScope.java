@@ -165,6 +165,15 @@ final class CandidateScope {
         put(
             table,
             SEARCH_REQUEST,
+            "skipIndexAwareProcessors",
+            Disposition.NOT_PROPAGATED,
+            "core's own coordinator bookkeeping, set by TransportSearchAction so a request core derives from the user "
+                + "request does not re-run the index-aware search request processors over an already-processed source. No "
+                + "REST surface, not serialized, package-private accessors: a leg can neither read nor set it"
+        );
+        put(
+            table,
+            SEARCH_REQUEST,
             "localClusterAlias",
             Disposition.NOT_PROPAGATED,
             "set only on core's cross-cluster sub-request, which fused mode never sends (it refuses cross-cluster search at "
