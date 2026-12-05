@@ -83,6 +83,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -1405,6 +1406,36 @@ public class NeuralSparseQueryBuilderTests extends OpenSearchTestCase {
             .searchAnalyzer(DEFAULT_ANALYZER);
 
         assertEquals(Map.of("100", 1f, "7592", 1f), queryBuilder.getQueryTokens(context));
+    }
+
+    public void testGetQueryTokens_whenAnalyzerOutputsNoTokens_thenReturnEmptyTokens() {
+        QueryShardContext context = mockContextWithBertLikeAnalyzer(null);
+        NeuralSparseQueryBuilder queryBuilder = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
+            .queryText(" ")
+            .searchAnalyzer(DEFAULT_ANALYZER);
+
+        assertEquals(Map.of(), queryBuilder.getQueryTokens(context));
+    }
+
+    @SneakyThrows
+    public void testGetQueryTokens_whenSeismicAndWordAnalysisFails_thenThrowException() {
+        QueryShardContext context = mock(QueryShardContext.class);
+        IndexAnalyzers indexAnalyzers = mock(IndexAnalyzers.class);
+        when(context.getIndexAnalyzers()).thenReturn(indexAnalyzers);
+        NamedAnalyzer namedAnalyzer = mock(NamedAnalyzer.class);
+        when(indexAnalyzers.getAnalyzers()).thenReturn(Map.of(DEFAULT_ANALYZER, namedAnalyzer));
+        MappedFieldType fieldType = mock(MappedFieldType.class);
+        when(fieldType.typeName()).thenReturn(SparseVectorFieldMapper.CONTENT_TYPE);
+        when(context.fieldMapper(anyString())).thenReturn(fieldType);
+        TokenStream tokenStream = mock(TokenStream.class);
+        when(namedAnalyzer.tokenStream(anyString(), anyString())).thenReturn(tokenStream);
+        doThrow(new IOException("broken stream")).when(tokenStream).reset();
+        NeuralSparseQueryBuilder queryBuilder = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
+            .queryText("hello")
+            .searchAnalyzer(DEFAULT_ANALYZER);
+
+        OpenSearchException exception = assertThrows(OpenSearchException.class, () -> queryBuilder.getQueryTokens(context));
+        assertTrue(exception.getMessage().contains("failed to analyze query text"));
     }
 
     /**
