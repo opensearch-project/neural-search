@@ -72,7 +72,6 @@ import org.opensearch.index.query.ParsedQuery;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.TermQueryBuilder;
-import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
 import org.opensearch.index.remote.RemoteStoreEnums;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.SearchOperationListener;
@@ -2387,18 +2386,6 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
     public void testSearchWith_whenHybridNestedInBoostingQuery_thenFail() {
         assertWrappedHybridQueryFails(
             hybridQuery -> org.apache.lucene.queries.function.FunctionScoreQuery.boostByQuery(hybridQuery, new MatchNoDocsQuery(), 0.5f)
-        );
-    }
-
-    @SneakyThrows
-    public void testSearchWith_whenHybridNestedInBlockJoinQuery_thenFail() {
-        assertWrappedHybridQueryFails(
-            hybridQuery -> new OpenSearchToParentBlockJoinQuery(
-                hybridQuery,
-                mock(BitSetProducer.class),
-                org.apache.lucene.search.join.ScoreMode.Avg,
-                "nested"
-            )
         );
     }
 

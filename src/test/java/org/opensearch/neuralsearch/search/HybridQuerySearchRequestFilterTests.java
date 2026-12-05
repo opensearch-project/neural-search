@@ -142,6 +142,37 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         verify(listener).onFailure(any(IllegalArgumentException.class));
     }
 
+    public void testApply_whenCollapseInnerHitsExpansionWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        BoolQueryBuilder groupQuery = QueryBuilders.boolQuery().must(hybridQuery).filter(new MatchQueryBuilder("group", "one"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(groupQuery));
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    public void testApply_whenBoolWrapsClassicHybridWithoutGroupConstraint_thenFails() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.boolQuery().must(hybridQuery))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener).onFailure(any(IllegalArgumentException.class));
+        verify(chain, never()).proceed(any(), any(), any(), any());
+    }
+
     public void testApply_whenBoostingNegativeContainsClassicHybrid_thenFails() {
         HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
         hybridQuery.add(new MatchQueryBuilder("field", "value"));

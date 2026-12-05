@@ -20,7 +20,6 @@ import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
 import org.opensearch.common.lucene.search.function.ScriptScoreQuery;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.mapper.MapperService;
-import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
 import org.opensearch.neuralsearch.query.HybridQuery;
 import org.opensearch.search.aggregations.AggregationProcessor;
 import org.opensearch.search.internal.ContextIndexSearcher;
@@ -120,21 +119,22 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
      * Check if a query is a compound type that could potentially contain a nested HybridQuery.
      */
     private boolean isCompoundQuery(final Query query) {
+        // Do not traverse OpenSearchToParentBlockJoinQuery here. Collapse inner_hits can place a valid top-level hybrid
+        // query under that wrapper during expansion. User-authored nested wrappers are rejected earlier from the
+        // QueryBuilder tree by HybridQuerySearchRequestFilter.
         return query instanceof BooleanQuery
             || query instanceof DisjunctionMaxQuery
             || query instanceof FunctionScoreQuery
             || query instanceof org.apache.lucene.queries.function.FunctionScoreQuery
             || query instanceof ConstantScoreQuery
             || query instanceof BoostQuery
-            || query instanceof ScriptScoreQuery
-            || query instanceof OpenSearchToParentBlockJoinQuery;
+            || query instanceof ScriptScoreQuery;
     }
 
     /**
      * Recursively check if a query tree contains a HybridQuery at any depth.
      * Traverses all compound query types uniformly: BooleanQuery, DisjunctionMaxQuery,
-     * both FunctionScoreQuery implementations, ConstantScoreQuery, BoostQuery, ScriptScoreQuery,
-     * and OpenSearchToParentBlockJoinQuery.
+     * both FunctionScoreQuery implementations, ConstantScoreQuery, BoostQuery, and ScriptScoreQuery.
      */
     private boolean containsHybridQuery(final Query query, final int depth) {
         if (query instanceof HybridQuery) {
@@ -165,8 +165,6 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
             return containsHybridQuery(constantScoreQuery.getQuery(), depth - 1);
         } else if (query instanceof BoostQuery boostQuery) {
             return containsHybridQuery(boostQuery.getQuery(), depth - 1);
-        } else if (query instanceof OpenSearchToParentBlockJoinQuery blockJoinQuery) {
-            return containsHybridQuery(blockJoinQuery.getChildQuery(), depth - 1);
         } else if (query instanceof ScriptScoreQuery) {
             // ScriptScoreQuery has no public getter for its inner query, use QueryVisitor
             AtomicBoolean found = new AtomicBoolean(false);

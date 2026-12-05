@@ -18,6 +18,7 @@ import org.apache.hc.core5.http.io.entity.EntityUtils;
 import org.junit.Before;
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
+import org.opensearch.client.ResponseException;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.rest.RestStatus;
@@ -30,7 +31,8 @@ import lombok.SneakyThrows;
  * instead of the bulk scorer. The default search path never builds a {@code HybridQueryScorer} at all -
  * {@code HybridScorerSupplier.bulkScorer()} returns a {@code HybridBulkScorer} which drives each raw
  * sub-scorer's own iterator. A caller only gets a real {@code Scorer} when it asks the weight for one,
- * which is what the profiler, an aggregation filter and a nested query do.
+ * which is what the profiler and an aggregation filter do. A hybrid query under a nested query used to take this path too,
+ * but that unsupported shape is now rejected because score normalization only works for a top-level hybrid query.
  * <p>
  * Every query here pairs such a caller with a sub-query that has a two-phase iterator - a bool with a
  * partial {@code minimum_should_match} over {@code match_phrase} clauses. {@code minimum_should_match}
@@ -60,7 +62,6 @@ public class HybridQueryScorerPathsIT extends BaseNeuralSearchIT {
     private static final int NESTED_DOC_COUNT = 400;
     // the last tenth of each index matches neither sub-query, see titleAndBody
     private static final int MATCHING_DOC_COUNT = DOC_COUNT / 10 * 9;
-    private static final int MATCHING_NESTED_DOC_COUNT = NESTED_DOC_COUNT / 10 * 9;
 
     @Before
     public void setUp() throws Exception {
@@ -111,7 +112,7 @@ public class HybridQueryScorerPathsIT extends BaseNeuralSearchIT {
     }
 
     @SneakyThrows
-    public void testHybridQuery_whenInsideNestedQueryAndSubQueryIsTwoPhase_thenAllMatchingParentsReturned() {
+    public void testHybridQuery_whenInsideNestedQuery_thenFails() {
         initializeNestedIndexIfNotExist();
 
         String query = String.format(
@@ -120,11 +121,13 @@ public class HybridQueryScorerPathsIT extends BaseNeuralSearchIT {
             NESTED_PATH,
             hybridQueryWithTwoPhaseSubQuery(NESTED_PATH + "." + TITLE_FIELD, NESTED_PATH + "." + BODY_FIELD)
         );
-        Map<String, Object> searchResponseAsMap = searchWithRawQuery(TEST_NESTED_INDEX, query, 10, null);
+        ResponseException exception = expectThrows(
+            ResponseException.class,
+            () -> searchWithRawQuery(TEST_NESTED_INDEX, query, 10, null)
+        );
 
-        assertEquals(MATCHING_NESTED_DOC_COUNT, totalHitsValue(searchResponseAsMap));
-        assertEquals(RELATION_EQUAL_TO, getTotalHits(searchResponseAsMap).get("relation"));
-        assertTrue(getDocumentIds(searchResponseAsMap).stream().allMatch(docId -> matchesHybridQuery(docId, NESTED_DOC_COUNT)));
+        assertEquals(RestStatus.BAD_REQUEST.getStatus(), exception.getResponse().getStatusLine().getStatusCode());
+        assertTrue(exception.getMessage().contains("hybrid query must be a top level query"));
     }
 
     /**

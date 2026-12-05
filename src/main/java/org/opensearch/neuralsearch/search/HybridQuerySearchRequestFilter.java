@@ -23,6 +23,7 @@ import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.core.action.ActionResponse;
+import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilderVisitor;
 import org.opensearch.neuralsearch.query.DefaultFusion;
@@ -525,12 +526,31 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
             return false;
         }
         QueryBuilder query = searchRequest.source().query();
-        if (query instanceof HybridQueryBuilder) {
+        if (query instanceof HybridQueryBuilder || isCollapseInnerHitsExpansionShape(query)) {
             return false;
         }
         WrappedClassicHybridFinder finder = new WrappedClassicHybridFinder();
         finder.accept(query);
         return finder.found;
+    }
+
+    /**
+     * Core expands collapse inner hits through an internal bool query containing the original hybrid in {@code must}
+     * and one group constraint in {@code filter} or {@code must_not}. The shard searcher already recognizes and safely
+     * transforms this shape. Letting the generic wrapped-query check reject it would break supported collapse requests.
+     */
+    private boolean isCollapseInnerHitsExpansionShape(final QueryBuilder query) {
+        if ((query instanceof BoolQueryBuilder) == false) {
+            return false;
+        }
+        BoolQueryBuilder boolQuery = (BoolQueryBuilder) query;
+        if (boolQuery.must().size() != 1
+            || boolQuery.should().isEmpty() == false
+            || boolQuery.filter().size() + boolQuery.mustNot().size() != 1) {
+            return false;
+        }
+        QueryBuilder mustQuery = boolQuery.must().getFirst();
+        return mustQuery instanceof HybridQueryBuilder hybridQueryBuilder && Objects.isNull(hybridQueryBuilder.fusion());
     }
 
     private static final class WrappedClassicHybridFinder implements QueryBuilderVisitor {
