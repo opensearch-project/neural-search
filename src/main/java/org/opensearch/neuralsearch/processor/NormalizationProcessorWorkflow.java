@@ -86,9 +86,13 @@ public class NormalizationProcessorWorkflow {
         List<CompoundTopDocs> queryTopDocs = getQueryTopDocs(querySearchResults);
 
         boolean isSingleShard = getIsSingleShard(request);
+        // explanations are handed to the response processor through the pipeline context
+        boolean isExplainEnabled = request.isExplain() && Objects.nonNull(request.getPipelineProcessingContext());
 
         // explain normalization on the raw scores, before normalizeScores replaces them
-        Map<DocIdAtSearchShard, ExplanationDetails> normalizationExplain = explainNormalization(request, queryTopDocs, isSingleShard);
+        Map<DocIdAtSearchShard, ExplanationDetails> normalizationExplain = isExplainEnabled
+            ? explainNormalization(request, queryTopDocs, isSingleShard)
+            : Map.of();
 
         // Data transfer object for score normalization used to pass nullable rankConstant which is only used in RRF
         NormalizeScoresDTO normalizeScoresDTO = NormalizeScoresDTO.builder()
@@ -101,10 +105,13 @@ public class NormalizationProcessorWorkflow {
         log.debug("Do score normalization");
         scoreNormalizer.normalizeScores(normalizeScoresDTO);
 
-        // explain combination on the normalized scores, the ones combineScores reads
-        explain(request, queryTopDocs, normalizationExplain);
-
         Sort sort = evaluateSortCriteria(querySearchResults, queryTopDocs);
+
+        // explain combination on the normalized scores, the ones combineScores reads
+        if (isExplainEnabled) {
+            explainCombination(request, queryTopDocs, normalizationExplain, sort, minScore);
+        }
+
         CombineScoresDto combineScoresDTO = CombineScoresDto.builder()
             .queryTopDocs(queryTopDocs)
             .scoreCombinationTechnique(request.getCombinationTechnique())
@@ -212,17 +219,15 @@ public class NormalizationProcessorWorkflow {
 
     /**
      * Explains the normalization of the raw sub-query scores. Runs before normalizeScores: explain reads scoreDoc.score and
-     * leaves it unchanged, so on already normalized scores it would explain a second normalization.
-     * @return normalization explanations per document, or null when there is nothing to explain
+     * leaves it unchanged, so on already normalized scores it would explain a second normalization. Called only when
+     * explain is enabled.
+     * @return normalization explanations per document, never null
      */
     private Map<DocIdAtSearchShard, ExplanationDetails> explainNormalization(
         final NormalizationProcessorWorkflowExecuteRequest request,
         final List<CompoundTopDocs> queryTopDocs,
         final boolean isSingleShard
     ) {
-        if (!request.isExplain() || Objects.isNull(request.getPipelineProcessingContext())) {
-            return null;
-        }
         ExplainDTO explainDTO = ExplainDTO.builder()
             .queryTopDocs(queryTopDocs)
             .explainableTechnique(request.getNormalizationTechnique())
@@ -234,47 +239,42 @@ public class NormalizationProcessorWorkflow {
     /**
      * Collects explanations from the combination technique on the normalized scores, pairs them with the normalization
      * explanations and saves them into pipeline context. Later that information will be read by the response processor to
-     * add it to search response
+     * add it to search response. Called only when explain is enabled, so the pipeline context is not null.
      */
-    private void explain(
+    private void explainCombination(
         final NormalizationProcessorWorkflowExecuteRequest request,
         final List<CompoundTopDocs> queryTopDocs,
-        final Map<DocIdAtSearchShard, ExplanationDetails> normalizationExplain
+        final Map<DocIdAtSearchShard, ExplanationDetails> normalizationExplain,
+        final Sort sort,
+        final Float minScore
     ) {
-        if (!request.isExplain()) {
-            return;
-        }
         // build final result object with all explain related information
-        if (Objects.nonNull(request.getPipelineProcessingContext())) {
-            Sort sortForQuery = evaluateSortCriteria(request.getQuerySearchResults(), queryTopDocs);
-            Float minScore = getMinScore(request);
-            Map<SearchShard, List<ExplanationDetails>> combinationExplain = scoreCombiner.explain(
-                queryTopDocs,
-                request.getCombinationTechnique(),
-                sortForQuery,
-                minScore
-            );
-            Map<SearchShard, List<CombinedExplanationDetails>> combinedExplanations = new HashMap<>();
-            for (Map.Entry<SearchShard, List<ExplanationDetails>> entry : combinationExplain.entrySet()) {
-                List<CombinedExplanationDetails> combinedDetailsList = new ArrayList<>();
-                for (ExplanationDetails explainDetail : entry.getValue()) {
-                    DocIdAtSearchShard docIdAtSearchShard = new DocIdAtSearchShard(explainDetail.getDocId(), entry.getKey());
-                    CombinedExplanationDetails combinedDetail = CombinedExplanationDetails.builder()
-                        .normalizationExplanations(normalizationExplain.get(docIdAtSearchShard))
-                        .combinationExplanations(explainDetail)
-                        .build();
-                    combinedDetailsList.add(combinedDetail);
-                }
-                combinedExplanations.put(entry.getKey(), combinedDetailsList);
+        Map<SearchShard, List<ExplanationDetails>> combinationExplain = scoreCombiner.explain(
+            queryTopDocs,
+            request.getCombinationTechnique(),
+            sort,
+            minScore
+        );
+        Map<SearchShard, List<CombinedExplanationDetails>> combinedExplanations = new HashMap<>();
+        for (Map.Entry<SearchShard, List<ExplanationDetails>> entry : combinationExplain.entrySet()) {
+            List<CombinedExplanationDetails> combinedDetailsList = new ArrayList<>();
+            for (ExplanationDetails explainDetail : entry.getValue()) {
+                DocIdAtSearchShard docIdAtSearchShard = new DocIdAtSearchShard(explainDetail.getDocId(), entry.getKey());
+                CombinedExplanationDetails combinedDetail = CombinedExplanationDetails.builder()
+                    .normalizationExplanations(normalizationExplain.get(docIdAtSearchShard))
+                    .combinationExplanations(explainDetail)
+                    .build();
+                combinedDetailsList.add(combinedDetail);
             }
-
-            ExplanationPayload explanationPayload = ExplanationPayload.builder()
-                .explainPayload(Map.of(ExplanationPayload.PayloadType.NORMALIZATION_PROCESSOR, combinedExplanations))
-                .build();
-            // store explain object to pipeline context
-            PipelineProcessingContext pipelineProcessingContext = request.getPipelineProcessingContext();
-            pipelineProcessingContext.setAttribute(EXPLANATION_RESPONSE_KEY, explanationPayload);
+            combinedExplanations.put(entry.getKey(), combinedDetailsList);
         }
+
+        ExplanationPayload explanationPayload = ExplanationPayload.builder()
+            .explainPayload(Map.of(ExplanationPayload.PayloadType.NORMALIZATION_PROCESSOR, combinedExplanations))
+            .build();
+        // store explain object to pipeline context
+        PipelineProcessingContext pipelineProcessingContext = request.getPipelineProcessingContext();
+        pipelineProcessingContext.setAttribute(EXPLANATION_RESPONSE_KEY, explanationPayload);
     }
 
     /**
