@@ -121,10 +121,7 @@ public class HybridQueryScorerPathsIT extends BaseNeuralSearchIT {
             NESTED_PATH,
             hybridQueryWithTwoPhaseSubQuery(NESTED_PATH + "." + TITLE_FIELD, NESTED_PATH + "." + BODY_FIELD)
         );
-        ResponseException exception = expectThrows(
-            ResponseException.class,
-            () -> searchWithRawQuery(TEST_NESTED_INDEX, query, 10, null)
-        );
+        ResponseException exception = expectThrows(ResponseException.class, () -> searchWithRawQuery(TEST_NESTED_INDEX, query, 10, null));
 
         assertEquals(RestStatus.BAD_REQUEST.getStatus(), exception.getResponse().getStatusLine().getStatusCode());
         assertTrue(exception.getMessage().contains("hybrid query must be a top level query"));
