@@ -7,11 +7,15 @@ package org.opensearch.neuralsearch.query;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.IntPredicate;
+import java.util.stream.IntStream;
 
 import org.apache.lucene.search.Query;
 import org.opensearch.core.common.io.stream.StreamInput;
@@ -29,6 +33,8 @@ import org.opensearch.index.query.QueryBuilderVisitor;
 import org.opensearch.index.query.QueryRewriteContext;
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.TermQueryBuilder;
+
+import static org.opensearch.neuralsearch.common.MinClusterVersionUtil.isVersionOnOrAfterMinReqVersionForFusedShardAddressing;
 
 /**
  * Internal query produced by {@link HybridQueryBuilder} when the resolver (fused) mode is enabled via the {@code fusion}
@@ -70,6 +76,11 @@ import org.opensearch.index.query.TermQueryBuilder;
  * {@code _index} — it is set from the shard target the response came from — and {@code HybridFusionOrchestrator} asserts
  * that on every leg's hits before fusing them, so the qualified form is always constructible.
  *
+ * <p>Under custom routing {@code _index} and {@code _id} still do not name one document: the same {@code _id} written under
+ * two routing values to two shards of one index is two documents. So each ranked doc also carries the shard number it
+ * was found on, and a shard keeps only the Top clauses for its own documents ({@link #buildSelfErasedQuery(int)}). The
+ * Tail's materialized legs and {@link #fusedWindowFilter} still address by {@code _index} and {@code _id}.
+ *
  * <p><b>inner_hits registration is decoupled from the Tail.</b> inner_hits are computed in the fetch phase from the
  * registered {@link InnerHitContextBuilder}s (per returned parent doc), not from whatever ran in the query phase — so a
  * leg only needs to be <i>registered</i>, never <i>executed</i>, for its inner_hits to be returned. {@code tailQueries}
@@ -102,8 +113,9 @@ import org.opensearch.index.query.TermQueryBuilder;
  * unaffected by any of this: core re-runs the inner query per returned parent there rather than the parent query.
  *
  * <p>This query is created internally by the coordinator self-erase and is never parseable from a search request. Its
- * wire form needs no version gate: the whole query type is new in the same version that introduced fused mode, and a
- * node predating that version cannot resolve this {@code NamedWriteable} name at all — so it fails on the query name
+ * wire form as shipped in 3.10.0 needs no version gate of its own: the whole query type is new in the version that
+ * introduced fused mode. Fields added after that, such as the shard numbers, are gated on the peer's stream version. A
+ * node predating fused mode cannot resolve this {@code NamedWriteable} name at all, so it fails on the query name
  * long before reading any field. Which is precisely why it must never be sent to one: that failure is a shard failure,
  * and a shard failure is a silently short answer under the default {@code allow_partial_search_results}. The coordinator
  * refuses fused mode outright while the cluster's minimum node version is below it, so this query is only ever built for
@@ -122,6 +134,14 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
      * Every Top clause is {@code _index}-qualified, so this array is what makes each one address exactly one document.
      */
     private final String[] indices;
+    /**
+     * Parallel to {@code ids}, or {@code null}: the shard number each ranked doc was found on. Under custom routing the
+     * same {@code _id} can be two documents on two shards of one index, so {@code _index} and {@code _id} do not name one
+     * document. With this array each shard keeps only the Top clauses for documents on its own shard (see
+     * {@link #buildSelfErasedQuery(int)}). {@code null} when the coordinator sent none, and on a peer before
+     * {@code MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING}; then every shard keeps every clause.
+     */
+    private final int[] shards;
     private final float[] scores;
     /** Legs executed in the query phase as the non-scoring Tail (empty for a Top-only query). */
     private final List<QueryBuilder> tailQueries;
@@ -160,11 +180,30 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
         List<QueryBuilder> namedOnlyQueries,
         HybridQueryBuilder originalQuery
     ) {
+        this(ids, indices, null, scores, tailQueries, innerHitsQueries, namedOnlyQueries, originalQuery);
+    }
+
+    /**
+     * @param shards the shard number of each ranked doc, parallel to {@code ids}, or {@code null} when not known. See
+     *               {@link #shards}.
+     */
+    public HybridFusionQueryBuilder(
+        String[] ids,
+        String[] indices,
+        int[] shards,
+        float[] scores,
+        List<QueryBuilder> tailQueries,
+        List<QueryBuilder> innerHitsQueries,
+        List<QueryBuilder> namedOnlyQueries,
+        HybridQueryBuilder originalQuery
+    ) {
         requireParallel(ids, indices, scores);
+        requireShardsParallel(ids, shards);
         assert Arrays.stream(indices).noneMatch(Objects::isNull)
             : "indices must be fully populated — a null element NPEs in writeStringArray";
         this.ids = ids;
         this.indices = indices;
+        this.shards = shards;
         this.scores = requireUsableAsBoosts(scores);
         this.tailQueries = Objects.isNull(tailQueries) ? new ArrayList<>() : tailQueries;
         this.innerHitsQueries = Objects.isNull(innerHitsQueries) ? new ArrayList<>() : innerHitsQueries;
@@ -210,6 +249,11 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
         return indices;
     }
 
+    /** The shard number each ranked document was found on, parallel to {@link #rankedIds()}, or {@code null}. Not a copy. */
+    int[] rankedShards() {
+        return shards;
+    }
+
     /** Convenience for a query with no name-only registrations — the Tail, where present, registers its own. */
     public HybridFusionQueryBuilder(
         String[] ids,
@@ -252,6 +296,21 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
                     ids.length,
                     indices.length,
                     scores.length
+                )
+            );
+        }
+    }
+
+    /** {@code shards} is optional, but when present it names one shard per ranked doc, like the arrays above. */
+    private static void requireShardsParallel(final String[] ids, final int[] shards) {
+        if (Objects.nonNull(shards) && shards.length != ids.length) {
+            throw new IllegalArgumentException(
+                String.format(
+                    Locale.ROOT,
+                    "[%s] the fused window's shard numbers must be parallel to its ids, but got [%d] ids and [%d] shards",
+                    NAME,
+                    ids.length,
+                    shards.length
                 )
             );
         }
@@ -311,9 +370,16 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
         this.scores = requireUsableAsBoosts(wireScores);
         this.tailQueries = in.readNamedWriteableList(QueryBuilder.class);
         this.innerHitsQueries = in.readNamedWriteableList(QueryBuilder.class);
-        // No wire-version gate: this query is built only for a cluster whose every node supports fused mode (see
-        // HybridQueryBuilder#requireClusterSupportsFusedMode), and it has never shipped in a released version.
+        // No wire-version gate up to here: this is the form 3.10.0 shipped, and this query is built only for a cluster
+        // whose every node supports fused mode (see HybridQueryBuilder#requireClusterSupportsFusedMode).
         this.namedOnlyQueries = in.readNamedWriteableList(QueryBuilder.class);
+        if (isVersionOnOrAfterMinReqVersionForFusedShardAddressing(in.getVersion()) && in.readBoolean()) {
+            int[] wireShards = in.readIntArray();
+            requireShardsParallel(wireIds, wireShards);
+            this.shards = wireShards;
+        } else {
+            this.shards = null;
+        }
         // Not on the wire: a wire copy is a shard copy, and the original is only ever read by a response processor on the
         // coordinator that built this query. See originalQuery().
         this.originalQuery = null;
@@ -321,12 +387,41 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
 
     @Override
     protected void doWriteTo(StreamOutput out) throws IOException {
-        out.writeStringArray(ids);
-        out.writeStringArray(indices);
-        out.writeFloatArray(scores);
+        boolean peerReadsShards = isVersionOnOrAfterMinReqVersionForFusedShardAddressing(out.getVersion());
+        // A peer that cannot read the shard numbers keeps every clause on every shard. Two clauses for one _index and _id
+        // would then both match both same-_id documents and sum their scores, so it gets each _index and _id once, at the
+        // better rank: the window as it was before shard addressing.
+        int[] positions = peerReadsShards || Objects.isNull(shards) ? null : firstPositionOfEachIndexAndId();
+        out.writeStringArray(Objects.isNull(positions) ? ids : pick(ids, positions));
+        out.writeStringArray(Objects.isNull(positions) ? indices : pick(indices, positions));
+        out.writeFloatArray(Objects.isNull(positions) ? scores : pick(scores, positions));
         out.writeNamedWriteableList(tailQueries);
         out.writeNamedWriteableList(innerHitsQueries);
         out.writeNamedWriteableList(namedOnlyQueries);
+        if (peerReadsShards) {
+            out.writeBoolean(Objects.nonNull(shards));
+            if (Objects.nonNull(shards)) {
+                out.writeIntArray(shards);
+            }
+        }
+    }
+
+    /** The position of the first ranked doc for each distinct {@code _index} and {@code _id}, in rank order. */
+    private int[] firstPositionOfEachIndexAndId() {
+        Set<List<String>> seen = new HashSet<>();
+        return IntStream.range(0, ids.length).filter(i -> seen.add(List.of(indices[i], ids[i]))).toArray();
+    }
+
+    private static String[] pick(final String[] values, final int[] positions) {
+        return Arrays.stream(positions).mapToObj(i -> values[i]).toArray(String[]::new);
+    }
+
+    private static float[] pick(final float[] values, final int[] positions) {
+        float[] picked = new float[positions.length];
+        for (int i = 0; i < positions.length; i++) {
+            picked[i] = values[positions[i]];
+        }
+        return picked;
     }
 
     @Override
@@ -367,6 +462,7 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
             HybridFusionQueryBuilder rewrittenBuilder = new HybridFusionQueryBuilder(
                 ids,
                 indices,
+                shards,
                 scores,
                 rewrittenTail,
                 rewrittenInnerHits,
@@ -383,7 +479,7 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
     @Override
     protected Query doToQuery(QueryShardContext context) throws IOException {
         registerNamedOnlyQueries(context);
-        return buildSelfErasedQuery().toQuery(context);
+        return buildSelfErasedQuery(context.getShardId()).toQuery(context);
     }
 
     /**
@@ -421,11 +517,34 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
      * unit-testable without a shard context.
      */
     BoolQueryBuilder buildSelfErasedQuery() {
+        return selfErasedQuery(position -> true);
+    }
+
+    /**
+     * The self-erased query as shard {@code shardId} runs it: the Top keeps only the ranked docs found on a shard with
+     * that number. The {@code _index} filter in each clause already rules out every other index, so together they name
+     * one shard. That keeps two same-{@code _id} documents on two shards of one index apart: each one's clause is present
+     * only on its own shard. Without shard numbers every clause is kept, as before.
+     *
+     * <p>Returns {@code match_none} when no Top clause is left and there is no Tail, because an empty {@code bool} would
+     * compile to {@code MatchAllDocsQuery}.
+     */
+    QueryBuilder buildSelfErasedQuery(final int shardId) {
+        BoolQueryBuilder composite = selfErasedQuery(position -> Objects.isNull(shards) || shards[position] == shardId);
+        if (composite.should().isEmpty() && composite.filter().isEmpty()) {
+            return new MatchNoneQueryBuilder();
+        }
+        return composite;
+    }
+
+    private BoolQueryBuilder selfErasedQuery(final IntPredicate keepRankedDoc) {
         // Top: constant_score(...)^fusedScore per ranked doc — the scoring should-clauses that return the fused window
         // in fused-score order.
         BoolQueryBuilder composite = new BoolQueryBuilder();
         for (int i = 0; i < ids.length; i++) {
-            composite.should(new ConstantScoreQueryBuilder(rankedDocQuery(i)).boost(scores[i]));
+            if (keepRankedDoc.test(i)) {
+                composite.should(new ConstantScoreQueryBuilder(rankedDocQuery(i)).boost(scores[i]));
+            }
         }
         // Tail: all leg matches as a non-scoring filter -> total hits and aggregations cover the full match set, and
         // highlighting has the sub-queries' terms available. A doc outside the window matches no Top clause — including
@@ -581,6 +700,7 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
     protected boolean doEquals(HybridFusionQueryBuilder other) {
         return Arrays.equals(ids, other.ids)
             && Arrays.equals(indices, other.indices)
+            && Arrays.equals(shards, other.shards)
             && Arrays.equals(scores, other.scores)
             && Objects.equals(tailQueries, other.tailQueries)
             && Objects.equals(innerHitsQueries, other.innerHitsQueries)
@@ -592,6 +712,7 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
         return Objects.hash(
             Arrays.hashCode(ids),
             Arrays.hashCode(indices),
+            Arrays.hashCode(shards),
             Arrays.hashCode(scores),
             tailQueries,
             innerHitsQueries,

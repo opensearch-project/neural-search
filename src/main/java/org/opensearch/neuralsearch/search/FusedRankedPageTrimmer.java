@@ -33,7 +33,9 @@ import org.opensearch.search.SearchHits;
  * direct leg of an enclosing one: its leg sub-search is a request of its own, so the enclosing fusion is handed the nested
  * ranking alone rather than Tail-only documents at score {@code 0} whose order says nothing about relevance.
  *
- * <p>Membership is decided by {@code _index} plus {@code _id}, the key fusion ranked by. Fused mode refuses
+ * <p>Membership is decided by {@code _index} plus {@code _id}. Fusion also keys by shard, because under custom routing
+ * the same {@code _id} can be two documents on two shards of one index (#1952); this trimmer does not yet, so when only
+ * one of two such documents was ranked, the other is kept at score {@code 0} rather than trimmed. Fused mode refuses
  * {@code stored_fields: "_none_"}, the one request shape whose hits carry no {@code _id}; should a hit still arrive
  * without either, membership cannot be decided and the page is returned as round 2 produced it.
  *

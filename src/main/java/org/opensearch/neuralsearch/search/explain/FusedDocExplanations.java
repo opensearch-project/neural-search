@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 
 import org.apache.lucene.search.Explanation;
+import org.opensearch.search.SearchHit;
 
 import lombok.Getter;
 import lombok.Setter;
@@ -115,6 +116,22 @@ public final class FusedDocExplanations {
     /** The fusion key for a document: its {@code _index}, the separator, and its {@code _id}. Never parsed back. */
     public static String documentKey(final String index, final String id) {
         return index + KEY_SEPARATOR + id;
+    }
+
+    /**
+     * The fusion key for a hit: {@link #documentKey(String, String)}, then the separator and the hit's shard number when
+     * the hit carries one. Under custom routing the same {@code _id} can be two documents on two shards of one index, and
+     * the shard number keeps them apart. Never parsed back.
+     */
+    public static String documentKey(final SearchHit hit) {
+        return Objects.isNull(hit.getShard())
+            ? documentKey(hit.getIndex(), hit.getId())
+            : documentKey(hit.getIndex(), hit.getId(), hit.getShard().getShardId().id());
+    }
+
+    /** The fusion key for a document on a known shard: {@link #documentKey(String, String)}, the separator, the shard. */
+    public static String documentKey(final String index, final String id, final int shard) {
+        return documentKey(index, id) + KEY_SEPARATOR + shard;
     }
 
     /**

@@ -124,6 +124,15 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
         return successfulItem(hits);
     }
 
+    /** The key a leg hit from {@link #hitFrom} on {@code INDEX} is fused and explained under. */
+    private SearchHit keyHit(String id) {
+        return hitFrom(0, INDEX, id, 0f);
+    }
+
+    private String explanationKey(String id) {
+        return FusedDocExplanations.documentKey(keyHit(id));
+    }
+
     private SearchHit hitFrom(int docId, String index, String id, float score) {
         SearchHit hit = new SearchHit(docId, id, Map.of(), Map.of());
         hit.score(score);
@@ -540,6 +549,90 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
             assertTrue("a single-index window must not drop the _index qualification", inner instanceof BoolQueryBuilder);
             assertEquals("qualified by _id AND _index", 2, ((BoolQueryBuilder) inner).filter().size());
         }
+    }
+
+    /**
+     * Custom routing (#1952): one index, the same {@code _id} written under two routing values to shards 0 and 1, so two
+     * documents. Keyed by {@code _index} + {@code _id} they fused as one entry, one leg score overwrote the other, and the
+     * round-2 clause for that entry matched both documents with one score. Each must keep its own score, and each shard
+     * must score only the document it holds.
+     */
+    public void testBuildFusedQuery_whenSameIdOnTwoShardsOfOneIndex_thenTwoDocumentsWithTheirOwnScores() {
+        List<QueryBuilder> legs = List.of(new MatchQueryBuilder("text", "hello"), new TermQueryBuilder("text", "place"));
+        MultiSearchResponse ms = multiSearch(routedLegItem(), routedLegItem());
+
+        HybridFusionQueryBuilder fused = (HybridFusionQueryBuilder) HybridFusionOrchestrator.buildFusedQuery(
+            new SearchSourceBuilder().trackTotalHits(false),
+            ms,
+            legs,
+            minMaxArithmetic(),
+            10
+        );
+
+        assertEquals("three documents, so three ranked entries", 3, fused.rankedIds().length);
+        float onShardZero = dupScore(fused.buildSelfErasedQuery(0));
+        float onShardOne = dupScore(fused.buildSelfErasedQuery(1));
+        assertEquals("the shard-0 dup has the top raw score in both legs", 1.0f, onShardZero, 1e-6f);
+        assertTrue("the shard-1 dup keeps its own, lower score, got " + onShardOne, onShardOne < onShardZero);
+        assertEquals("shard 1 holds one ranked document", 1, ((BoolQueryBuilder) fused.buildSelfErasedQuery(1)).should().size());
+    }
+
+    /** The fast path assembles the page from the legs: both documents must be on it, each with its own score. */
+    public void testBuildFusedResult_whenFastPathAndSameIdOnTwoShards_thenBothDocumentsAreOnThePage() {
+        List<QueryBuilder> legs = List.of(new MatchQueryBuilder("text", "hello"), new TermQueryBuilder("text", "place"));
+
+        HybridFusionOrchestrator.FusedResult result = fusedResult(
+            new SearchSourceBuilder().size(3).trackTotalHits(false),
+            multiSearch(routedLegItem(), routedLegItem()),
+            legs,
+            10,
+            true,
+            new TotalHits[1]
+        );
+
+        SearchHit[] page = result.assembledHits().getHits();
+        assertEquals("every document is on the page", 3, page.length);
+        List<SearchHit> dups = Arrays.stream(page).filter(hit -> "dup".equals(hit.getId())).toList();
+        assertEquals("both same-_id documents are on the page", 2, dups.size());
+        assertNotEquals("each one carries its own score", dups.get(0).getScore(), dups.get(1).getScore(), 0.0f);
+    }
+
+    /**
+     * Equal fused scores rank by {@code _index}, then {@code _id}, as they did before the shard joined the key. Compared as
+     * three-part strings, {@code "a b#0"} would sort before {@code "a#0"}, because a space sorts before the separator.
+     */
+    public void testBuildFusedQuery_whenScoresTie_thenOrderIsByIdBeforeShard() {
+        List<QueryBuilder> legs = List.of(new MatchQueryBuilder("text", "hello"));
+        SearchHit[] tied = { hitInShard(1, "a b", 5.0f, 0), hitInShard(2, "a", 5.0f, 0) };
+
+        HybridFusionQueryBuilder fused = (HybridFusionQueryBuilder) HybridFusionOrchestrator.buildFusedQuery(
+            new SearchSourceBuilder().trackTotalHits(false),
+            multiSearch(successfulItem(tied)),
+            legs,
+            minMaxArithmetic(),
+            10
+        );
+
+        assertEquals(List.of("a", "a b"), Arrays.asList(fused.rankedIds()));
+    }
+
+    /** One leg's hits: {@code dup} on shard 0 (raw 9) and on shard 1 (raw 4), and {@code p1} on shard 0 (raw 7). */
+    private MultiSearchResponse.Item routedLegItem() {
+        return successfulItem(
+            new SearchHit[] { hitInShard(1, "dup", 9.0f, 0), hitInShard(2, "p1", 7.0f, 0), hitInShard(3, "dup", 4.0f, 1) }
+        );
+    }
+
+    /** The boost of the one Top clause addressing {@code dup} in a shard's compiled query. */
+    private float dupScore(QueryBuilder shardQuery) {
+        for (QueryBuilder clause : ((BoolQueryBuilder) shardQuery).should()) {
+            for (QueryBuilder filter : ((BoolQueryBuilder) ((ConstantScoreQueryBuilder) clause).innerQuery()).filter()) {
+                if (filter instanceof IdsQueryBuilder ids && ids.ids().contains("dup")) {
+                    return clause.boost();
+                }
+            }
+        }
+        throw new AssertionError("no Top clause for dup in " + shardQuery);
     }
 
     /**
@@ -1105,7 +1198,7 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
         );
         assertEquals("and the normalizer's own", "min_max normalization of:", explanations.normalizationDescription());
 
-        Explanation tree = explanations.explain(FusedDocExplanations.documentKey(INDEX, "1"), Float.NaN);
+        Explanation tree = explanations.explain(explanationKey("1"), Float.NaN);
         assertNotNull("the one ranked document is described", tree);
         assertEquals("one node per leg that matched", 2, tree.getDetails().length);
         for (int leg = 0; leg < 2; leg++) {
@@ -1158,7 +1251,7 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
         // would have passed against it.
         assertNotEquals("rrf normalization of:", explanations.normalizationDescription());
 
-        Explanation tree = explanations.explain(FusedDocExplanations.documentKey(INDEX, "1"), Float.NaN);
+        Explanation tree = explanations.explain(explanationKey("1"), Float.NaN);
         for (Explanation legNode : tree.getDetails()) {
             assertEquals("rrf, rank_constant [" + rankConstant + "] normalization of:", legNode.getDescription());
         }
@@ -1190,17 +1283,17 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
         assertEquals(
             "the document both legs matched keeps both nodes",
             2,
-            explanations.explain(FusedDocExplanations.documentKey(INDEX, "2"), Float.NaN).getDetails().length
+            explanations.explain(explanationKey("2"), Float.NaN).getDetails().length
         );
         assertEquals(
             "a document only leg 0 matched gets one node, not two with a zero",
             1,
-            explanations.explain(FusedDocExplanations.documentKey(INDEX, "1"), Float.NaN).getDetails().length
+            explanations.explain(explanationKey("1"), Float.NaN).getDetails().length
         );
         assertEquals(
             "and likewise for one only the last leg matched",
             1,
-            explanations.explain(FusedDocExplanations.documentKey(INDEX, "3"), Float.NaN).getDetails().length
+            explanations.explain(explanationKey("3"), Float.NaN).getDetails().length
         );
     }
 
@@ -1226,17 +1319,14 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
         Map<String, Float> ranked = fusedScoresById(fused);
         assertEquals("window=1 ranks one document", 1, ranked.size());
         String rankedId = ranked.keySet().iterator().next();
-        assertNotNull(
-            "the ranked document is described",
-            explanations.explain(FusedDocExplanations.documentKey(INDEX, rankedId), Float.NaN)
-        );
+        assertNotNull("the ranked document is described", explanations.explain(explanationKey(rankedId), Float.NaN));
         for (String dropped : List.of("1", "2", "3")) {
             if (dropped.equals(rankedId)) {
                 continue;
             }
             assertNull(
                 "a document the window dropped has no fused score to describe",
-                explanations.explain(FusedDocExplanations.documentKey(INDEX, dropped), Float.NaN)
+                explanations.explain(explanationKey(dropped), Float.NaN)
             );
         }
     }
@@ -1714,7 +1804,7 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
         // Round 2 ranks document 3 by the floored score: that is what its Top clause boost carries.
         assertEquals(HybridFusionOrchestrator.MIN_RANKED_SCORE, fusedScoresById(fused).get("3"), 0.0f);
 
-        Explanation tree = explanations.explain(FusedDocExplanations.documentKey(INDEX, "3"), HybridFusionOrchestrator.MIN_RANKED_SCORE);
+        Explanation tree = explanations.explain(explanationKey("3"), HybridFusionOrchestrator.MIN_RANKED_SCORE);
         assertNotNull("the document is in the window, so it is described", tree);
         assertEquals(
             "the floor moved the score, so the top node names what round 2 returned rather than relabelling the combination",

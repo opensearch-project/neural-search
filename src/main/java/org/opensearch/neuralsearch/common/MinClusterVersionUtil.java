@@ -46,6 +46,11 @@ public final class MinClusterVersionUtil {
     // mixed cluster by the rolling-upgrade HybridSearchWithScoreAndFieldSortIT (the restart upgrade has no mixed phase, so it
     // cannot exercise the gate).
     public static final Version MINIMAL_SUPPORTED_VERSION_SCORE_AND_FIELD_SORT_IN_HYBRID_QUERY = Version.V_3_11_0;
+    // The release whose fused-mode round 2 carries each ranked document's shard number, so a shard scores only the documents
+    // it holds. Under custom routing the same _id can be two documents on two shards of one index (#1952). A peer before it
+    // gets the old wire form, with each _index and _id sent once. Held to by
+    // HybridFusionQueryBuilderTests#testShardAddressingMinimumVersion_isNotBehindTheVersionUnderDevelopment.
+    public static final Version MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING = Version.V_3_11_0;
 
     // Constant for neural_knn_query version check
     public static final String NEURAL_KNN_QUERY = "neural_knn_query";
@@ -119,6 +124,17 @@ public final class MinClusterVersionUtil {
      */
     public static boolean isVersionOnOrAfterMinReqVersionForFusedModeInHybridQuery(Version version) {
         return version.onOrAfter(MINIMAL_SUPPORTED_VERSION_FUSED_MODE_IN_HYBRID_QUERY);
+    }
+
+    /**
+     * Checks whether a peer stream can carry the shard number of each ranked document in the fused-mode round-2 query.
+     * Pass the negotiated version of the peer stream.
+     *
+     * @param version The version to check
+     * @return true if the version is on or after the minimum required version
+     */
+    public static boolean isVersionOnOrAfterMinReqVersionForFusedShardAddressing(Version version) {
+        return version.onOrAfter(MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING);
     }
 
     /**

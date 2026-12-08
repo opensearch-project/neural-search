@@ -2665,7 +2665,7 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertNotNull(
             "and it describes a document the legs actually ranked",
             published.get()
-                .explain(org.opensearch.neuralsearch.search.explain.FusedDocExplanations.documentKey("test-index", "2"), Float.NaN)
+                .explain(org.opensearch.neuralsearch.search.explain.FusedDocExplanations.documentKey("test-index", "2", 0), Float.NaN)
         );
     }
 
