@@ -7,20 +7,18 @@ package org.opensearch.neuralsearch.search.query;
 import java.io.IOException;
 import java.util.LinkedList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntSupplier;
 
 import lombok.NoArgsConstructor;
-import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
-import org.apache.lucene.search.ConstantScoreQuery;
-import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.Query;
-import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
-import org.opensearch.common.lucene.search.function.ScriptScoreQuery;
+import org.apache.lucene.search.QueryVisitor;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
 import org.opensearch.neuralsearch.query.HybridQuery;
+import org.opensearch.neuralsearch.sparse.query.SparseVectorQuery;
 import org.opensearch.search.aggregations.AggregationProcessor;
 import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.SearchContext;
@@ -107,79 +105,86 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
             }
         }
 
-        // Only check for nested hybrid if the query is a compound type that could contain one.
-        // Simple leaf queries (term, match, etc.) cannot contain hybrid queries.
-        if (isCompoundQuery(query) && containsHybridQuery(query, getMaxDepthLimit(searchContext))) {
+        if (containsHybridQuery(query, () -> getMaxDepthLimit(searchContext))) {
             throw new IllegalArgumentException(HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE);
         }
         return query;
     }
 
     /**
-     * Check if a query is a compound type that could potentially contain a nested HybridQuery.
+     * Whether a {@link HybridQuery} sits below this query, at most {@code maxDepth} levels down. Found through
+     * {@link Query#visit}, so every wrapper that hands its sub-queries to a {@link QueryVisitor} is covered without being
+     * listed here: {@link BooleanQuery}, {@code DisjunctionMaxQuery}, both {@code FunctionScoreQuery} classes,
+     * {@code ConstantScoreQuery}, {@code BoostQuery} and {@code ScriptScoreQuery} among them. The depth limit is read only
+     * when the walk reaches a wrapper below the query itself, so a leaf query or a bool of leaves does not pay for it.
+     *
+     * <p>Not found here:
+     * <ul>
+     *   <li>A hybrid under a {@code nested} query: {@link OpenSearchToParentBlockJoinQuery} is not descended into, because a
+     *       hybrid under a nested query is a supported scorer path (#1946). Lucene's own block-join queries are leaves to a
+     *       visitor.</li>
+     *   <li>A hybrid in a {@code neural_sparse} query's filter: {@link SparseVectorQuery} is not descended into. A filter only
+     *       selects documents, and a {@code knn} or {@code neural_knn} query does not hand its filter to a visitor either.</li>
+     *   <li>A hybrid in the {@code negative} clause of a {@code boosting} query. Lucene's
+     *       {@link org.apache.lucene.queries.function.FunctionScoreQuery}, which {@code boosting} builds, visits only the
+     *       positive query: the negative one is held in a {@code DoubleValuesSource}. {@code HybridQuerySearchRequestFilter}
+     *       refuses that shape on the request as submitted, so one written by a search request processor is not refused.</li>
+     *   <li>A hybrid below a query that a visitor sees as a leaf, such as the {@code LateParsingQuery} of {@code has_child}
+     *       and {@code has_parent}.</li>
+     * </ul>
      */
-    private boolean isCompoundQuery(final Query query) {
-        // Do not traverse OpenSearchToParentBlockJoinQuery here. A hybrid under a nested query is a supported scorer path;
-        // the request-layer finder deliberately leaves the same QueryBuilder subtree alone.
-        return query instanceof BooleanQuery
-            || query instanceof DisjunctionMaxQuery
-            || query instanceof FunctionScoreQuery
-            || query instanceof org.apache.lucene.queries.function.FunctionScoreQuery
-            || query instanceof ConstantScoreQuery
-            || query instanceof BoostQuery
-            || query instanceof ScriptScoreQuery;
+    private static boolean containsHybridQuery(final Query query, final IntSupplier maxDepth) {
+        HybridQueryFinder finder = new HybridQueryFinder(maxDepth);
+        query.visit(finder.visitorBelow(query, 1));
+        return finder.found;
     }
 
-    /**
-     * Recursively check if a query tree contains a HybridQuery at any depth.
-     * Traverses all compound query types uniformly: BooleanQuery, DisjunctionMaxQuery,
-     * both FunctionScoreQuery implementations, ConstantScoreQuery, BoostQuery, and ScriptScoreQuery.
-     */
-    private boolean containsHybridQuery(final Query query, final int depth) {
-        if (query instanceof HybridQuery) {
-            return true;
-        }
-        if (depth <= 0) {
-            log.error("reached max nested query limit while checking for hybrid query");
-            return false;
+    private static final class HybridQueryFinder {
+        private final IntSupplier maxDepthSupplier;
+        private int maxDepth = -1;
+        private boolean found;
+
+        private HybridQueryFinder(final IntSupplier maxDepthSupplier) {
+            this.maxDepthSupplier = maxDepthSupplier;
         }
 
-        if (query instanceof BooleanQuery booleanQuery) {
-            for (BooleanClause clause : booleanQuery.clauses()) {
-                if (containsHybridQuery(clause.query(), depth - 1)) {
-                    return true;
-                }
+        private int maxDepth() {
+            if (maxDepth < 0) {
+                maxDepth = maxDepthSupplier.getAsInt();
             }
-        } else if (query instanceof DisjunctionMaxQuery disjunctionMaxQuery) {
-            for (Query disjunct : disjunctionMaxQuery) {
-                if (containsHybridQuery(disjunct, depth - 1)) {
-                    return true;
-                }
-            }
-        } else if (query instanceof FunctionScoreQuery functionScoreQuery) {
-            return containsHybridQuery(functionScoreQuery.getSubQuery(), depth - 1);
-        } else if (query instanceof org.apache.lucene.queries.function.FunctionScoreQuery functionScoreQuery) {
-            return containsHybridQuery(functionScoreQuery.getWrappedQuery(), depth - 1);
-        } else if (query instanceof ConstantScoreQuery constantScoreQuery) {
-            return containsHybridQuery(constantScoreQuery.getQuery(), depth - 1);
-        } else if (query instanceof BoostQuery boostQuery) {
-            return containsHybridQuery(boostQuery.getQuery(), depth - 1);
-        } else if (query instanceof ScriptScoreQuery) {
-            // ScriptScoreQuery has no public getter for its inner query, use QueryVisitor
-            AtomicBoolean found = new AtomicBoolean(false);
-            query.visit(new org.apache.lucene.search.QueryVisitor() {
+            return maxDepth;
+        }
+
+        /**
+         * The visitor for the sub-queries of {@code parent}, which sit {@code level} levels below the query being checked.
+         * A query can ask for several sub-visitors for itself, as {@link BooleanQuery} does for each kind of clause, so a
+         * wrapper costs one level however many it asks for.
+         */
+        private QueryVisitor visitorBelow(final Query parent, final int level) {
+            return new QueryVisitor() {
                 @Override
-                public org.apache.lucene.search.QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
-                    if (parent instanceof HybridQuery) {
-                        found.set(true);
+                public QueryVisitor getSubVisitor(final BooleanClause.Occur occur, final Query subParent) {
+                    if (found) {
+                        return EMPTY_VISITOR;
                     }
-                    return this;
+                    if (subParent instanceof HybridQuery) {
+                        found = true;
+                        return EMPTY_VISITOR;
+                    }
+                    if (subParent instanceof OpenSearchToParentBlockJoinQuery || subParent instanceof SparseVectorQuery) {
+                        return EMPTY_VISITOR;
+                    }
+                    if (subParent == parent) {
+                        return this;
+                    }
+                    if (level + 1 > maxDepth()) {
+                        log.error("reached max nested query limit while checking for hybrid query");
+                        return EMPTY_VISITOR;
+                    }
+                    return visitorBelow(subParent, level + 1);
                 }
-            });
-            return found.get();
+            };
         }
-
-        return false;
     }
 
     private int getMaxDepthLimit(final SearchContext searchContext) {

@@ -16,6 +16,12 @@ import java.util.Set;
 
 import org.apache.lucene.search.BooleanClause;
 import org.opensearch.action.ActionRequest;
+import org.opensearch.action.admin.indices.validate.query.QueryExplanation;
+import org.opensearch.action.admin.indices.validate.query.ValidateQueryAction;
+import org.opensearch.action.admin.indices.validate.query.ValidateQueryRequest;
+import org.opensearch.action.admin.indices.validate.query.ValidateQueryResponse;
+import org.opensearch.action.explain.ExplainAction;
+import org.opensearch.action.explain.ExplainRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
@@ -23,8 +29,6 @@ import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.core.action.ActionResponse;
-import org.opensearch.index.query.BoolQueryBuilder;
-import org.opensearch.index.query.NestedQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilderVisitor;
 import org.opensearch.neuralsearch.query.DefaultFusion;
@@ -42,8 +46,12 @@ import org.opensearch.tasks.Task;
 import lombok.extern.log4j.Log4j2;
 
 /**
- * An ActionFilter that rejects wrapped classic hybrid queries, automatically disables batched reduction for supported
- * top-level classic hybrid queries, and attaches per-leg profiling to fused hybrids.
+ * An ActionFilter that rejects a classic hybrid query in a boosting query's negative clause, automatically disables batched
+ * reduction for hybrid queries, and attaches per-leg profiling to fused hybrids.
+ *
+ * The rejection covers {@code _search}, {@code _validate/query} and {@code _explain}. A classic hybrid in that clause is
+ * hidden from the shard-side check in {@code HybridQueryPhaseSearcher}, which refuses a classic hybrid in any other wrapper
+ * (see {@link BoostingNegativeHybridFinder}).
  *
  * This filter intercepts all search requests and checks if they contain a hybrid query.
  * If a hybrid query is detected with search_type=dfs_query_then_fetch, the request is rejected.
@@ -102,20 +110,39 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
         ActionListener<Response> listener,
         ActionFilterChain<Request, Response> chain
     ) {
-        // only intercept search actions
+        // _validate/query and _explain build the Lucene query without the query phase, so the shard-side check never sees
+        // their query; this refusal is the only one they get, and it must match the one _search gets below.
+        if (ValidateQueryAction.NAME.equals(action) && request instanceof ValidateQueryRequest validateQueryRequest) {
+            if (BoostingNegativeHybridFinder.containsClassicHybridInBoostingNegative(validateQueryRequest.query())) {
+                // Reported the way core reports a query that fails its coordinator rewrite: valid false, not an error.
+                listener.onResponse((Response) invalidQueryResponse());
+                return;
+            }
+        } else if (ExplainAction.NAME.equals(action) && request instanceof ExplainRequest explainRequest) {
+            if (BoostingNegativeHybridFinder.containsClassicHybridInBoostingNegative(explainRequest.query())) {
+                listener.onFailure(new IllegalArgumentException(HybridQueryUtil.HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE));
+                return;
+            }
+        }
         if (SearchAction.NAME.equals(action) && request instanceof SearchRequest) {
+            // A classic hybrid in a boosting query's negative clause is the one wrapped hybrid the shard cannot see, so it is
+            // refused here; every other wrapper is refused by HybridQueryPhaseSearcher (see BoostingNegativeHybridFinder). On
+            // the request as submitted, ahead of the default fusion below: that turns a top-level classic hybrid into a fused
+            // one, which the walk does not descend into.
+            SearchSourceBuilder submittedSource = ((SearchRequest) request).source();
+            if (Objects.nonNull(submittedSource)
+                && BoostingNegativeHybridFinder.containsClassicHybridInBoostingNegative(submittedSource.query())) {
+                listener.onFailure(new IllegalArgumentException(HybridQueryUtil.HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE));
+                return;
+            }
+
             // A classic hybrid that no search pipeline would combine runs in fused mode with the default techniques, on a copy
-            // of the request: the caller's request stays as written. First, because it decides which of the paths below the
-            // request takes: a request that now carries fusion needs neither classic workaround, and attachFusedReporting
-            // attaches to the copy's query.
+            // of the request: the caller's request stays as written. First among the paths below, because it decides which
+            // of them the request takes: a request that now carries fusion needs neither classic workaround, and
+            // attachFusedReporting attaches to the copy's query.
             SearchRequest searchRequest = DefaultFusion.applyTo((SearchRequest) request);
             if (searchRequest != request) {
                 request = (Request) searchRequest;
-            }
-
-            if (containsWrappedClassicHybridQuery(searchRequest)) {
-                listener.onFailure(new IllegalArgumentException(HybridQueryUtil.HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE));
-                return;
             }
 
             // These workarounds apply to CLASSIC hybrid only. Resolver (fused) mode self-erases at the coordinator into
@@ -518,70 +545,17 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
         }
     }
 
-    /**
-     * Find a classic hybrid below another query builder before conversion to Lucene queries. This catches branches that
-     * Lucene wrappers do not expose, notably the negative branch of a boosting query.
-     */
-    private boolean containsWrappedClassicHybridQuery(final SearchRequest searchRequest) {
-        if (Objects.isNull(searchRequest.source()) || Objects.isNull(searchRequest.source().query())) {
-            return false;
-        }
-        QueryBuilder query = searchRequest.source().query();
-        if (query instanceof HybridQueryBuilder || isCollapseInnerHitsExpansionShape(query)) {
-            return false;
-        }
-        WrappedClassicHybridFinder finder = new WrappedClassicHybridFinder();
-        finder.accept(query);
-        return finder.found;
-    }
-
-    /**
-     * Core expands collapse inner hits through an internal bool query containing the original hybrid in {@code must}
-     * and one group constraint in {@code filter} or {@code must_not}. The shard searcher already recognizes and safely
-     * transforms this shape. Letting the generic wrapped-query check reject it would break supported collapse requests.
-     */
-    private boolean isCollapseInnerHitsExpansionShape(final QueryBuilder query) {
-        if ((query instanceof BoolQueryBuilder) == false) {
-            return false;
-        }
-        BoolQueryBuilder boolQuery = (BoolQueryBuilder) query;
-        if (boolQuery.must().size() != 1
-            || boolQuery.should().isEmpty() == false
-            || boolQuery.filter().size() + boolQuery.mustNot().size() != 1) {
-            return false;
-        }
-        QueryBuilder mustQuery = boolQuery.must().getFirst();
-        return mustQuery instanceof HybridQueryBuilder hybridQueryBuilder && Objects.isNull(hybridQueryBuilder.fusion());
-    }
-
-    private static final class WrappedClassicHybridFinder implements QueryBuilderVisitor {
-        private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
-        private boolean found;
-
-        @Override
-        public void accept(final QueryBuilder queryBuilder) {
-            if (found || entered.add(queryBuilder) == false) {
-                return;
-            }
-            if (queryBuilder instanceof HybridQueryBuilder hybridQueryBuilder && Objects.isNull(hybridQueryBuilder.fusion())) {
-                found = true;
-                return;
-            }
-            // A classic hybrid inside a nested query is a supported scorer path and protects the #1946 regression.
-            if (queryBuilder instanceof NestedQueryBuilder) {
-                return;
-            }
-            queryBuilder.visit(this);
-            QueryBuilder neuralKnnFilter = HybridQueryBuilder.neuralKnnFilter(queryBuilder);
-            if (Objects.nonNull(neuralKnnFilter)) {
-                accept(neuralKnnFilter);
-            }
-        }
-
-        @Override
-        public QueryBuilderVisitor getChildVisitor(final BooleanClause.Occur occur) {
-            return this;
-        }
+    /** A {@code _validate/query} response for a query that cannot run, shaped like core's for a failed coordinator rewrite. */
+    private static ValidateQueryResponse invalidQueryResponse() {
+        QueryExplanation explanation = new QueryExplanation(
+            null,
+            QueryExplanation.RANDOM_SHARD,
+            false,
+            null,
+            HybridQueryUtil.HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE
+        );
+        // No shard ran: the query was refused on the coordinating node.
+        return new ValidateQueryResponse(false, List.of(explanation), 0, 0, 0, null);
     }
 
     /**

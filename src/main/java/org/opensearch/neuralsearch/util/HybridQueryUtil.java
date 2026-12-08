@@ -42,7 +42,7 @@ public class HybridQueryUtil {
         "hybrid query does not support search_type [dfs_query_then_fetch]";
     public static final String HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE =
         "hybrid query must be a top level query and cannot be wrapped into other queries."
-            + " To use scoring wrapper queries (function_score, script_score, etc.) with hybrid sub-queries,"
+            + " To use a wrapper query (bool, boosting, function_score, script_score, etc.) with hybrid sub-queries,"
             + " replace the hybrid clause with a bool query using should clauses containing the same sub-queries";
 
     /**
@@ -269,7 +269,7 @@ public class HybridQueryUtil {
             // In case of nested fields and alias filter, hybrid query is wrapped under bool query and lies in the first clause.
             List<BooleanClause> booleanClauses = ((BooleanQuery) query).clauses();
             if (!(booleanClauses.getFirst().query() instanceof HybridQuery)) {
-                throw new IllegalArgumentException("hybrid query must be a top level query and cannot be wrapped into other queries");
+                throw new IllegalArgumentException(HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE);
             }
             hybridQuery = (HybridQuery) booleanClauses.getFirst().query();
         } else if (Objects.isNull(query) || query instanceof HybridQuery) {

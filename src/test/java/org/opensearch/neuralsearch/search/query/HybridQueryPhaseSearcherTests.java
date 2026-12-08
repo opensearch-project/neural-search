@@ -33,7 +33,10 @@ import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.DoubleValuesSource;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
@@ -2386,6 +2389,31 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
     public void testSearchWith_whenHybridNestedInBoostingQuery_thenFail() {
         assertWrappedHybridQueryFails(
             hybridQuery -> org.apache.lucene.queries.function.FunctionScoreQuery.boostByQuery(hybridQuery, new MatchNoDocsQuery(), 0.5f)
+        );
+    }
+
+    /**
+     * A bool hands its non-MUST clauses to a second sub-visitor it asks for itself; the wrapper still costs one level of
+     * depth, so a hybrid as deep as the limit allows is found.
+     */
+    @SneakyThrows
+    public void testSearchWith_whenHybridIsAtTheDepthLimitBelowBoolShouldClauses_thenFail() {
+        int depthLimit = MapperService.INDEX_MAPPING_DEPTH_LIMIT_SETTING.getDefault(Settings.EMPTY).intValue();
+        assertWrappedHybridQueryFails(hybridQuery -> {
+            Query query = hybridQuery;
+            for (int i = 0; i < depthLimit; i++) {
+                query = new BooleanQuery.Builder().add(query, BooleanClause.Occur.SHOULD)
+                    .add(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), BooleanClause.Occur.SHOULD)
+                    .build();
+            }
+            return query;
+        });
+    }
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridNestedInLuceneFunctionScoreQuery_thenFail() {
+        assertWrappedHybridQueryFails(
+            hybridQuery -> new org.apache.lucene.queries.function.FunctionScoreQuery(hybridQuery, DoubleValuesSource.constant(2.0))
         );
     }
 
