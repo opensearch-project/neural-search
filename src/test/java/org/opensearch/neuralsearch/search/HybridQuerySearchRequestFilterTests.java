@@ -157,6 +157,22 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
     }
 
+    public void testApply_whenNestedQueryWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("nested.field", "value"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.nestedQuery("nested", hybridQuery, org.apache.lucene.search.join.ScoreMode.Max))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
     public void testApply_whenBoolWrapsClassicHybridWithoutGroupConstraint_thenFails() {
         HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
         hybridQuery.add(new MatchQueryBuilder("field", "value"));

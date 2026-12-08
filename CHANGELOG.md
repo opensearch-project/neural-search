@@ -11,7 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
 
 ### Bug Fixes
-* [Hybrid Query] Reject classic hybrid queries wrapped in `boosting` or `nested` queries instead of silently skipping score normalization, #517 ([#2117](https://github.com/opensearch-project/neural-search/pull/2117))
+* [Hybrid Query] Reject classic hybrid queries wrapped in `boosting` queries instead of silently skipping score normalization, #517 ([#2117](https://github.com/opensearch-project/neural-search/pull/2117))
 * [Hybrid Query] Fix `explain: true` on a field-sorted hybrid query ordering the explanations by score, and filtering them by `min_score`, when the first shard result is empty: the explain step now uses the sort of the combination step ([#2114](https://github.com/opensearch-project/neural-search/pull/2114))
 * [Hybrid Query] Fix `explain: true` changing the `_score` values and, for `z_score`, the hit order of a classic hybrid query: scores are now normalized once, and the explanation's top node matches its children ([#2104](https://github.com/opensearch-project/neural-search/pull/2104))
 * [Hybrid Query] Point the `sort: [_score, <field>]` without `collapse` version gate at the release that ships it, so a rolling upgrade no longer accepts the shape while a node that cannot order such a page is still in the cluster ([#2103](https://github.com/opensearch-project/neural-search/pull/2103))

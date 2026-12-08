@@ -119,9 +119,8 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
      * Check if a query is a compound type that could potentially contain a nested HybridQuery.
      */
     private boolean isCompoundQuery(final Query query) {
-        // Do not traverse OpenSearchToParentBlockJoinQuery here. Collapse inner_hits can place a valid top-level hybrid
-        // query under that wrapper during expansion. User-authored nested wrappers are rejected earlier from the
-        // QueryBuilder tree by HybridQuerySearchRequestFilter.
+        // Do not traverse OpenSearchToParentBlockJoinQuery here. A hybrid under a nested query is a supported scorer path;
+        // the request-layer finder deliberately leaves the same QueryBuilder subtree alone.
         return query instanceof BooleanQuery
             || query instanceof DisjunctionMaxQuery
             || query instanceof FunctionScoreQuery

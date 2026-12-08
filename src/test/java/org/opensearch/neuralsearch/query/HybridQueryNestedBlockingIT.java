@@ -19,7 +19,6 @@ import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.DisMaxQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
-import org.apache.lucene.search.join.ScoreMode;
 import org.opensearch.neuralsearch.BaseNeuralSearchIT;
 
 import com.google.common.primitives.Floats;
@@ -29,7 +28,7 @@ import lombok.SneakyThrows;
  * Integration tests verifying that hybrid queries nested inside other compound queries
  * are correctly blocked with a clear error message. Hybrid query must always be the
  * top-level query — nesting it inside function_score, constant_score, bool, dis_max,
- * boosting, nested, or any combination thereof is not supported.
+ * boosting, or any combination thereof is not supported.
  */
 public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
 
@@ -37,8 +36,6 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
     private static final String SEARCH_PIPELINE = "phase-results-hybrid-nested-blocking-pipeline";
     private static final String TEST_KNN_VECTOR_FIELD = "test-knn-vector-1";
     private static final String TEST_TEXT_FIELD = "test-text-field-1";
-    private static final String TEST_NESTED_PATH = "chapters";
-    private static final String TEST_NESTED_TEXT_FIELD = TEST_NESTED_PATH + ".text";
     private static final String QUERY_TEXT = "hello";
     private static final String QUERY_TEXT_2 = "world";
     private static final String DOC_TEXT_1 = "Hello world";
@@ -61,14 +58,10 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         if (indexExists(TEST_INDEX)) {
             return;
         }
-        createIndexWithConfiguration(
+        prepareKnnIndex(
             TEST_INDEX,
-            buildIndexConfiguration(
-                Collections.singletonList(new KNNFieldConfig(TEST_KNN_VECTOR_FIELD, TEST_DIMENSION, TEST_SPACE_TYPE)),
-                Map.of(TEST_NESTED_PATH, Map.of("text", "text")),
-                1
-            ),
-            ""
+            Collections.singletonList(new KNNFieldConfig(TEST_KNN_VECTOR_FIELD, TEST_DIMENSION, TEST_SPACE_TYPE)),
+            1
         );
         addKnnDoc(
             TEST_INDEX,
@@ -93,13 +86,6 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         HybridQueryBuilder hybridQueryBuilder = new HybridQueryBuilder();
         hybridQueryBuilder.add(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT));
         hybridQueryBuilder.add(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT_2));
-        return hybridQueryBuilder;
-    }
-
-    private HybridQueryBuilder createNestedFieldHybridQuery() {
-        HybridQueryBuilder hybridQueryBuilder = new HybridQueryBuilder();
-        hybridQueryBuilder.add(QueryBuilders.matchQuery(TEST_NESTED_TEXT_FIELD, QUERY_TEXT));
-        hybridQueryBuilder.add(QueryBuilders.matchQuery(TEST_NESTED_TEXT_FIELD, QUERY_TEXT_2));
         return hybridQueryBuilder;
     }
 
@@ -139,11 +125,6 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
             QueryBuilders.boostingQuery(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT), createSimpleHybridQuery())
                 .negativeBoost(0.5f)
         );
-    }
-
-    @SneakyThrows
-    public void testNestedHybrid_whenWrappedInNestedQuery_thenFail() {
-        assertNestedHybridBlocked(QueryBuilders.nestedQuery(TEST_NESTED_PATH, createNestedFieldHybridQuery(), ScoreMode.Max));
     }
 
     @SneakyThrows

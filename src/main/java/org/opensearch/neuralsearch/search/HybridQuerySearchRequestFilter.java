@@ -24,6 +24,7 @@ import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.NestedQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilderVisitor;
 import org.opensearch.neuralsearch.query.DefaultFusion;
@@ -564,6 +565,10 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
             }
             if (queryBuilder instanceof HybridQueryBuilder hybridQueryBuilder && Objects.isNull(hybridQueryBuilder.fusion())) {
                 found = true;
+                return;
+            }
+            // A classic hybrid inside a nested query is a supported scorer path and protects the #1946 regression.
+            if (queryBuilder instanceof NestedQueryBuilder) {
                 return;
             }
             queryBuilder.visit(this);
