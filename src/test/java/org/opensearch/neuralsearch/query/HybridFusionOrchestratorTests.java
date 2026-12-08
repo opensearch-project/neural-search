@@ -577,6 +577,31 @@ public class HybridFusionOrchestratorTests extends OpenSearchTestCase {
         assertEquals("shard 1 holds one ranked document", 1, ((BoolQueryBuilder) fused.buildSelfErasedQuery(1)).should().size());
     }
 
+    /**
+     * A ranked document whose hit carries no shard cannot be confined to one, so the window carries no shard numbers and
+     * round 2 addresses every ranked document by {@code _index} and {@code _id}, as before #1952.
+     */
+    public void testBuildFusedQuery_whenAHitCarriesNoShard_thenTheWindowCarriesNoShardNumbers() {
+        List<QueryBuilder> legs = List.of(new MatchQueryBuilder("text", "hello"), new TermQueryBuilder("text", "place"));
+        SearchHit shardless = hitInShard(2, "p1", 7.0f, 0);
+        shardless.shard(null); // keeps the _index the shard target set
+        MultiSearchResponse ms = multiSearch(
+            successfulItem(new SearchHit[] { hitInShard(1, "dup", 9.0f, 1), shardless }),
+            legItem(Map.of())
+        );
+
+        HybridFusionQueryBuilder fused = (HybridFusionQueryBuilder) HybridFusionOrchestrator.buildFusedQuery(
+            new SearchSourceBuilder().trackTotalHits(false),
+            ms,
+            legs,
+            minMaxArithmetic(),
+            10
+        );
+
+        assertNull(fused.rankedShards());
+        assertEquals("every shard scores every ranked document", 2, ((BoolQueryBuilder) fused.buildSelfErasedQuery(0)).should().size());
+    }
+
     /** The fast path assembles the page from the legs: both documents must be on it, each with its own score. */
     public void testBuildFusedResult_whenFastPathAndSameIdOnTwoShards_thenBothDocumentsAreOnThePage() {
         List<QueryBuilder> legs = List.of(new MatchQueryBuilder("text", "hello"), new TermQueryBuilder("text", "place"));

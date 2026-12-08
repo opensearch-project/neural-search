@@ -612,6 +612,14 @@ public class FusedExplanationMergerTests extends OpenSearchTestCase {
         assertNotEquals(FusedDocExplanations.documentKey(onShardZero), FusedDocExplanations.documentKey(onShardOne));
     }
 
+    /** A hit without a shard cannot be keyed by one, so its key is the {@code _index} plus {@code _id} form. */
+    public void testDocumentKey_whenTheHitCarriesNoShard_thenTheKeyHasNoShard() {
+        SearchHit shardless = hit("dup", 1.0f);
+        shardless.shard(null); // keeps the _index the shard target set
+
+        assertEquals(FusedDocExplanations.documentKey(INDEX, "dup"), FusedDocExplanations.documentKey(shardless));
+    }
+
     /** One document, two legs, with a raw explanation under each. */
     private FusedDocExplanations collected(final String id, final float fusedScore, final float... normalizedScores) {
         return collectedRunAt(id, fusedScore, fusedScore, normalizedScores);

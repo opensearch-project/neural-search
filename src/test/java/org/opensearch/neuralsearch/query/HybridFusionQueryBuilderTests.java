@@ -655,6 +655,23 @@ public class HybridFusionQueryBuilderTests extends OpenSearchTestCase {
         );
     }
 
+    public void testShardsMustBeParallelToIds() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new HybridFusionQueryBuilder(
+                new String[] { "d1", "d2" },
+                new String[] { "idx", "idx" },
+                new int[] { 0 },
+                new float[] { 1.0f, 0.5f },
+                List.of(),
+                List.of(),
+                List.of(),
+                null
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("[2] ids and [1] shards"));
+    }
+
     public void testArraysAreRevalidatedOffTheWire() throws Exception {
         // The wire constructor is the reason this is a real check rather than an assert, exactly as for the scores: the
         // length relation is not something a peer can be trusted to have preserved, and asserts are absent on a production
