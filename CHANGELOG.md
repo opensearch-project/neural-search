@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Hybrid Query] Resolve the index default search pipeline as core does when a targeted index sets it to `_none`, for `fusion: "pipeline"` and top-level `weights` ([#2084](https://github.com/opensearch-project/neural-search/pull/2084))
 * [Hybrid Query] Fixed hybrid query without search pipeline, it runs run fusion mode with default techniques ([#2084](https://github.com/opensearch-project/neural-search/pull/2084))
 * [Hybrid Query] Fix inaccurate hits.total.value on hybrid queries with a small size, caused by top-k heap eviction feeding min-competitive-score pruning before track_total_hits' threshold was reached ([opensearch-project/OpenSearch#22823](https://github.com/opensearch-project/OpenSearch/issues/22823))
+* [Neural Sparse Query] Reject a `query_text` that the analyzer turns into only `[UNK]` tokens, instead of silently returning no hits ([#2062](https://github.com/opensearch-project/neural-search/issues/2062))
 
 ### Infrastructure
 * Fix flaky hybrid collapse collector tests by keeping insertion order when the test index is force-merged ([#2075](https://github.com/opensearch-project/neural-search/issues/2075))
