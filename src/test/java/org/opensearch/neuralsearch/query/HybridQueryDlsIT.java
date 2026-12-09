@@ -119,17 +119,18 @@ public class HybridQueryDlsIT extends BaseNeuralSearchIT {
         assertTrue(refused.getMessage(), refused.getMessage().contains("global aggregations are not supported when DLS is activated"));
     }
 
-    public void testDlsSupportsSuggestionBearingHybridRequest() throws Exception {
+    public void testDlsRefusesTermSuggestionOnHybridRequest() throws Exception {
+        // Without DLS a term suggester on a hybrid request returns its candidates as usual.
         Map<String, Object> adminResponseWithSuggest = performSearch(hybridRequestWithSuggest(), false);
         assertHitIds(adminResponseWithSuggest, ALL_DOCUMENT_IDS);
         assertSuggestionContains(adminResponseWithSuggest, "allowed-label-suggest", "document");
 
-        Map<String, Object> restrictedResponseWithSuggest = performSearch(hybridRequestWithSuggest(), true);
-        assertHitIds(restrictedResponseWithSuggest, ALLOWED_DOCUMENT_IDS);
-        // This verifies that a suggestion-bearing hybrid request remains compatible with DLS. Term-dictionary candidate
-        // filtering is existing Security plugin behavior and is outside this regression test's scope, so the absence of
-        // suggestions sourced only from blocked documents is intentionally not asserted here.
-        assertSuggestionContains(restrictedResponseWithSuggest, "allowed-label-suggest", "document");
+        // Under DLS the security plugin refuses it outright (security#6840): term and phrase suggesters draw their
+        // candidates from the index's term dictionary and statistics rather than from the documents the user may see, so
+        // running one would read the restricted documents. The hybrid request is refused like any other query. The
+        // completion suggester is not restricted.
+        ResponseException refused = expectThrows(ResponseException.class, () -> performRequest(hybridRequestWithSuggest(), true));
+        assertTrue(refused.getMessage(), refused.getMessage().contains("Term and phrase suggestions are not supported"));
     }
 
     public void testDlsCombinesWithExistingHybridFilter() throws Exception {
