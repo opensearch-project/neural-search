@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Enhancements
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
+* [Seismic] Allocate the merge's doc ID mapping arrays once per clustering batch instead of once per term, #2120 ([#2121](https://github.com/opensearch-project/neural-search/pull/2121))
 
 ### Bug Fixes
 * [Hybrid Query] Fix fused mode merging two documents that share an `_id` on different shards of one index under custom routing: fusion now keys each document by its shard as well, and round 2 scores each document only on its own shard, so both come back with their own scores and a page past the ranked documents drops the one that was not ranked, #1952 ([#2118](https://github.com/opensearch-project/neural-search/pull/2118))
