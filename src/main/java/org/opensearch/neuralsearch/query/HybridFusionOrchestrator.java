@@ -869,15 +869,18 @@ final class HybridFusionOrchestrator {
      * Nothing here tolerates a missing index on purpose — see that method for why a fallback would be worse.
      */
     private static RankedDocs toRankedDocs(Map<String, Float> scoresByKey, Map<String, SearchHit> identityByKey, int windowSize) {
-        List<Map.Entry<String, Float>> ranked = new ArrayList<>(scoresByKey.entrySet());
         // Equal scores by _index, then _id, then shard. The two-part key keeps the order the ranking had before the shard
         // joined the key: comparing the three-part key alone would put "a b#0" before "a#0", where "a" used to come first.
+        // It is built once per document here, not inside the comparator, which runs over every fused document.
+        List<RankCandidate> ranked = new ArrayList<>(scoresByKey.size());
+        for (Map.Entry<String, Float> entry : scoresByKey.entrySet()) {
+            SearchHit hit = identityByKey.get(entry.getKey());
+            ranked.add(new RankCandidate(entry.getKey(), entry.getValue(), FusedDocExplanations.documentKey(hit.getIndex(), hit.getId())));
+        }
         ranked.sort(
-            Comparator.<Map.Entry<String, Float>>comparingDouble(e -> -e.getValue())
-                .thenComparing(
-                    e -> FusedDocExplanations.documentKey(identityByKey.get(e.getKey()).getIndex(), identityByKey.get(e.getKey()).getId())
-                )
-                .thenComparing(Map.Entry::getKey)
+            Comparator.comparingDouble((RankCandidate candidate) -> -candidate.score())
+                .thenComparing(RankCandidate::indexAndId)
+                .thenComparing(RankCandidate::key)
         );
         if (ranked.size() > windowSize) {
             ranked = ranked.subList(0, windowSize);
@@ -889,7 +892,7 @@ final class HybridFusionOrchestrator {
         float[] scores = new float[ranked.size()];
         SearchHit[] hits = new SearchHit[ranked.size()];
         for (int i = 0; i < ranked.size(); i++) {
-            String key = ranked.get(i).getKey();
+            String key = ranked.get(i).key();
             // Resolved through the side map, never by parsing the composite key — an _id may contain the separator.
             SearchHit hit = identityByKey.get(key);
             ids[i] = hit.getId();
@@ -899,7 +902,7 @@ final class HybridFusionOrchestrator {
             } else {
                 shards[i] = hit.getShard().getShardId().id();
             }
-            scores[i] = scoreAboveTail(ranked.get(i).getValue());
+            scores[i] = scoreAboveTail(ranked.get(i).score());
             hits[i] = hit;
         }
         // A ranked doc without a shard cannot be confined to one, so none is: round 2 then addresses by _index and _id.
@@ -1524,6 +1527,10 @@ final class HybridFusionOrchestrator {
             totals[leg] = items[leg].getResponse().getHits().getTotalHits();
         }
         return totals;
+    }
+
+    /** One fused document while the window is sorted: its fusion key, fused score and {@code _index} + {@code _id} key. */
+    private record RankCandidate(String key, float score, String indexAndId) {
     }
 
     /** The fused window in score order. {@code indices} is parallel to {@code ids} and fully populated — every entry names

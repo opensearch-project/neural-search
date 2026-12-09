@@ -48,8 +48,10 @@ public final class MinClusterVersionUtil {
     public static final Version MINIMAL_SUPPORTED_VERSION_SCORE_AND_FIELD_SORT_IN_HYBRID_QUERY = Version.V_3_11_0;
     // The release whose fused-mode round 2 carries each ranked document's shard number, so a shard scores only the documents
     // it holds. Under custom routing the same _id can be two documents on two shards of one index (#1952). A peer before it
-    // gets the old wire form, with each _index and _id sent once. Held to by
-    // HybridFusionQueryBuilderTests#testShardAddressingMinimumVersion_isNotBehindTheVersionUnderDevelopment.
+    // gets the 3.10 wire form with each _index and _id once, at the better-ranked document's score, so on that peer's shards
+    // the other document with that _id takes the same score. Held to by
+    // HybridFusionQueryBuilderTests#testShardAddressingMinimumVersion_isNotBehindTheVersionUnderDevelopment, and across a real
+    // mixed cluster by the rolling-upgrade HybridSearchFusedModeRoutingIT, which runs on a 3.10 base only.
     public static final Version MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING = Version.V_3_11_0;
 
     // Constant for neural_knn_query version check

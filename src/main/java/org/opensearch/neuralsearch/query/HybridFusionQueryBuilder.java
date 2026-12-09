@@ -15,7 +15,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.IntPredicate;
-import java.util.stream.IntStream;
 
 import org.apache.lucene.search.Query;
 import org.opensearch.core.common.io.stream.StreamInput;
@@ -301,9 +300,16 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
         }
     }
 
-    /** {@code shards} is optional, but when present it names one shard per ranked doc, like the arrays above. */
+    /**
+     * {@code shards} is optional, but when present it names one shard per ranked doc, like the arrays above, and every entry
+     * is a real shard number. A negative one matches no shard, so that document's Top clause would be dropped on every shard
+     * and the document would come back unscored or not at all, with no error. Checked off the wire too, as the scores are.
+     */
     private static void requireShardsParallel(final String[] ids, final int[] shards) {
-        if (Objects.nonNull(shards) && shards.length != ids.length) {
+        if (Objects.isNull(shards)) {
+            return;
+        }
+        if (shards.length != ids.length) {
             throw new IllegalArgumentException(
                 String.format(
                     Locale.ROOT,
@@ -313,6 +319,13 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
                     shards.length
                 )
             );
+        }
+        for (int shard : shards) {
+            if (shard < 0) {
+                throw new IllegalArgumentException(
+                    String.format(Locale.ROOT, "[%s] shard numbers in the fused window must not be negative, but one was [%d]", NAME, shard)
+                );
+            }
         }
     }
 
@@ -374,7 +387,7 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
         // whose every node supports fused mode (see HybridQueryBuilder#requireClusterSupportsFusedMode).
         this.namedOnlyQueries = in.readNamedWriteableList(QueryBuilder.class);
         if (isVersionOnOrAfterMinReqVersionForFusedShardAddressing(in.getVersion()) && in.readBoolean()) {
-            int[] wireShards = in.readIntArray();
+            int[] wireShards = in.readVIntArray();
             requireShardsParallel(wireIds, wireShards);
             this.shards = wireShards;
         } else {
@@ -389,8 +402,10 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
     protected void doWriteTo(StreamOutput out) throws IOException {
         boolean peerReadsShards = isVersionOnOrAfterMinReqVersionForFusedShardAddressing(out.getVersion());
         // A peer that cannot read the shard numbers keeps every clause on every shard. Two clauses for one _index and _id
-        // would then both match both same-_id documents and sum their scores, so it gets each _index and _id once, at the
-        // better rank: the window as it was before shard addressing.
+        // would then both match both same-_id documents and sum their scores, so it gets each _index and _id once, with
+        // the score of the better-ranked document. On a shard of such a peer, the other document with that _id matches
+        // the same clause and takes that score. This is not the pre-3.11 window either: there the two documents were one
+        // entry, scored from whichever document each leg returned last.
         int[] positions = peerReadsShards || Objects.isNull(shards) ? null : firstPositionOfEachIndexAndId();
         out.writeStringArray(Objects.isNull(positions) ? ids : pick(ids, positions));
         out.writeStringArray(Objects.isNull(positions) ? indices : pick(indices, positions));
@@ -401,7 +416,8 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
         if (peerReadsShards) {
             out.writeBoolean(Objects.nonNull(shards));
             if (Objects.nonNull(shards)) {
-                out.writeIntArray(shards);
+                // Shard numbers are small and per index, so a VInt takes one or two bytes where an int takes four.
+                out.writeVIntArray(shards);
             }
         }
     }
@@ -409,7 +425,14 @@ public class HybridFusionQueryBuilder extends AbstractQueryBuilder<HybridFusionQ
     /** The position of the first ranked doc for each distinct {@code _index} and {@code _id}, in rank order. */
     private int[] firstPositionOfEachIndexAndId() {
         Set<List<String>> seen = new HashSet<>();
-        return IntStream.range(0, ids.length).filter(i -> seen.add(List.of(indices[i], ids[i]))).toArray();
+        int[] positions = new int[ids.length];
+        int count = 0;
+        for (int i = 0; i < ids.length; i++) {
+            if (seen.add(List.of(indices[i], ids[i]))) {
+                positions[count++] = i;
+            }
+        }
+        return Arrays.copyOf(positions, count);
     }
 
     private static String[] pick(final String[] values, final int[] positions) {

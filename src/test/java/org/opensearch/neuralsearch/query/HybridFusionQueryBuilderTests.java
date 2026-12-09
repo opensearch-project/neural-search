@@ -688,6 +688,66 @@ public class HybridFusionQueryBuilderTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * A negative shard number matches no shard, so the document's Top clause would be dropped everywhere and it would come
+     * back unscored or not at all, with no error. A peer cannot be trusted to send valid ones, so they are checked off the
+     * wire, as the scores are.
+     */
+    public void testShardsAreRevalidatedOffTheWire_whenOneIsNegative_thenRefused() throws Exception {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> readBackWithShards(
+                new String[] { "d1", "d2" },
+                new String[] { "idx", "idx" },
+                new float[] { 0.5f, 0.25f },
+                new int[] { 0, -1 }
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("[-1]"));
+        assertArrayEquals(
+            "baseline: the same byte layout deserializes when every shard number is valid",
+            new int[] { 0, 1 },
+            readBackWithShards(new String[] { "d1", "d2" }, new String[] { "idx", "idx" }, new float[] { 0.5f, 0.25f }, new int[] { 0, 1 })
+                .rankedShards()
+        );
+    }
+
+    public void testShardsMustNotBeNegative() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new HybridFusionQueryBuilder(
+                new String[] { "d1" },
+                new String[] { "idx" },
+                new int[] { -3 },
+                new float[] { 1.0f },
+                List.of(),
+                List.of(),
+                List.of(),
+                null
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("[-3]"));
+    }
+
+    /** As {@link #readBackWithArrays}, with the shard numbers on the wire too. */
+    private HybridFusionQueryBuilder readBackWithShards(String[] ids, String[] indices, float[] scores, int[] shards) throws Exception {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeFloat(AbstractQueryBuilder.DEFAULT_BOOST);
+            out.writeOptionalString(null);
+            out.writeStringArray(ids);
+            out.writeStringArray(indices);
+            out.writeFloatArray(scores);
+            out.writeNamedWriteableList(List.of());
+            out.writeNamedWriteableList(List.of());
+            out.writeNamedWriteableList(List.of());
+            out.writeBoolean(true);
+            out.writeVIntArray(shards);
+            try (StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), namedWriteableRegistry())) {
+                return new HybridFusionQueryBuilder(in);
+            }
+        }
+    }
+
     /** Hand-writes this query's wire form with one chosen fused score — the only way to present a value the ctor refuses. */
     private HybridFusionQueryBuilder readBackWithScore(float score) throws Exception {
         return readBackWithArrays(new String[] { "d1" }, new String[] { "idx" }, new float[] { score });
@@ -783,7 +843,8 @@ public class HybridFusionQueryBuilderTests extends OpenSearchTestCase {
 
     /**
      * A 3.10 shard cannot read the shard numbers. Sending it both {@code dup} clauses would match both documents twice and
-     * sum the two scores, so the lower-ranked duplicate is left out and the shard sees the window it saw before.
+     * sum the two scores, so the lower-ranked duplicate is left out and the shard gets that _id once, with the better-ranked
+     * document's score.
      */
     public void testSerialization_whenPeerPredatesShardAddressing_thenSameIndexAndIdIsSentOnce() throws Exception {
         HybridFusionQueryBuilder original = shardAddressedWindow();
