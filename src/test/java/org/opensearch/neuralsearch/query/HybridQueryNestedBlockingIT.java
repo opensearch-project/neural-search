@@ -40,7 +40,9 @@ import lombok.SneakyThrows;
  * boosting query is refused on the coordinating node, by {@code HybridQuerySearchRequestFilter}, before any shard runs:
  * the shard cannot see that clause. Every other wrapper (function_score, constant_score, bool, dis_max, the positive clause
  * of boosting, and any combination of them) is refused on the shard, by {@code HybridQueryPhaseSearcher}, which reports it
- * as a failed search phase. No search pipeline is needed for either refusal.
+ * as a failed search phase. No search pipeline is needed for either refusal. Every node of the test cluster runs the same
+ * version, so the shard check's version gate is open; the mixed-cluster side is covered by the rolling-upgrade
+ * {@code HybridSearchWrappedHybridRefusalIT}.
  */
 public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
 

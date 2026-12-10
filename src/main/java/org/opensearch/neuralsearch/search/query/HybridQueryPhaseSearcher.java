@@ -9,6 +9,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.function.IntSupplier;
 
+import com.google.common.annotations.VisibleForTesting;
 import lombok.NoArgsConstructor;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
@@ -17,6 +18,7 @@ import org.apache.lucene.search.QueryVisitor;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
+import org.opensearch.neuralsearch.common.MinClusterVersionUtil;
 import org.opensearch.neuralsearch.query.HybridQuery;
 import org.opensearch.neuralsearch.sparse.query.SparseVectorQuery;
 import org.opensearch.search.aggregations.AggregationProcessor;
@@ -105,10 +107,25 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
             }
         }
 
-        if (containsHybridQuery(query, () -> getMaxDepthLimit(searchContext))) {
+        if (containsWrappedHybridQuery(query, () -> getMaxDepthLimit(searchContext))) {
             throw new IllegalArgumentException(HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE);
         }
         return query;
+    }
+
+    /**
+     * Whether a {@link HybridQuery} sits below this query, decided by the visitor-based check once every node in the cluster
+     * runs the release that ships it, and by the check before it ({@link LegacyWrappedHybridQueryCheck}) until then. One
+     * search spans shards on nodes of both releases during a rolling upgrade, so a shard that refused what an older shard
+     * still serves would answer with a 200 carrying failed shards and part of the hits. See
+     * {@link MinClusterVersionUtil#MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD}.
+     */
+    @VisibleForTesting
+    static boolean containsWrappedHybridQuery(final Query query, final IntSupplier maxDepth) {
+        if (MinClusterVersionUtil.isClusterOnOrAfterMinReqVersionForWrappedHybridRefusalOnShard()) {
+            return containsHybridQuery(query, maxDepth);
+        }
+        return LegacyWrappedHybridQueryCheck.containsHybridQuery(query, maxDepth);
     }
 
     /**

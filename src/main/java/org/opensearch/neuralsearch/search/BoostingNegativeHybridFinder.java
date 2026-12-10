@@ -35,9 +35,9 @@ import lombok.extern.log4j.Log4j2;
  * <p>That clause is the one place a classic hybrid reaches a shard where the shard-side check cannot see it.
  * {@code BoostingQueryBuilder#doToQuery} builds Lucene's {@code FunctionScoreQuery.boostByQuery(positive, negative, boost)},
  * which keeps the negative query inside a {@code DoubleValuesSource} and exposes, through both its getters and its
- * {@code visit}, only the positive one. Every other wrapper of a classic hybrid is left to
- * {@code HybridQueryPhaseSearcher}, which sees the Lucene query the shard is about to run, including what the search
- * pipeline's request processors did to it.
+ * {@code visit}, only the positive one. Other wrappers of a classic hybrid are left to {@code HybridQueryPhaseSearcher},
+ * which sees the Lucene query the shard is about to run, including what the search pipeline's request processors did to it;
+ * its javadoc lists what it refuses, and which check it runs while the cluster is mid-upgrade.
  *
  * <p>The walk:
  * <ul>

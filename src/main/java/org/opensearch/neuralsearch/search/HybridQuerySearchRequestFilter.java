@@ -50,8 +50,8 @@ import lombok.extern.log4j.Log4j2;
  * reduction for hybrid queries, and attaches per-leg profiling to fused hybrids.
  *
  * The rejection covers {@code _search}, {@code _validate/query} and {@code _explain}. A classic hybrid in that clause is
- * hidden from the shard-side check in {@code HybridQueryPhaseSearcher}, which refuses a classic hybrid in any other wrapper
- * (see {@link BoostingNegativeHybridFinder}).
+ * hidden from the shard-side check in {@code HybridQueryPhaseSearcher}, which handles the other wrappers (see
+ * {@link BoostingNegativeHybridFinder}). This refusal is not version-gated: it decides the whole request on this node.
  *
  * This filter intercepts all search requests and checks if they contain a hybrid query.
  * If a hybrid query is detected with search_type=dfs_query_then_fetch, the request is rejected.
@@ -126,7 +126,7 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
         }
         if (SearchAction.NAME.equals(action) && request instanceof SearchRequest) {
             // A classic hybrid in a boosting query's negative clause is the one wrapped hybrid the shard cannot see, so it is
-            // refused here; every other wrapper is refused by HybridQueryPhaseSearcher (see BoostingNegativeHybridFinder). On
+            // refused here; other wrappers are left to HybridQueryPhaseSearcher (see BoostingNegativeHybridFinder). On
             // the request as submitted, ahead of the default fusion below: that turns a top-level classic hybrid into a fused
             // one, which the walk does not descend into.
             SearchSourceBuilder submittedSource = ((SearchRequest) request).source();

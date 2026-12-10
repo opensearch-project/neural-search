@@ -16,6 +16,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.opensearch.index.mapper.SeqNoFieldMapper.PRIMARY_TERM_NAME;
 import static org.opensearch.index.remote.RemoteStoreEnums.PathType.HASHED_PREFIX;
+import static org.opensearch.neuralsearch.common.MinClusterVersionUtil.MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD;
 import static org.opensearch.neuralsearch.search.util.HybridSearchResultFormatUtil.isHybridQueryStartStopElement;
 
 import java.io.IOException;
@@ -42,6 +43,7 @@ import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
@@ -49,6 +51,7 @@ import org.opensearch.common.lucene.search.function.ScriptScoreQuery;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.join.BitSetProducer;
+import org.apache.lucene.search.join.QueryBitSetProducer;
 import org.apache.lucene.search.join.ToChildBlockJoinQuery;
 import org.apache.lucene.store.Directory;
 import org.junit.Before;
@@ -81,6 +84,8 @@ import org.opensearch.index.shard.SearchOperationListener;
 import org.opensearch.neuralsearch.query.HybridQuery;
 import org.opensearch.neuralsearch.query.HybridQueryBuilder;
 import org.opensearch.neuralsearch.query.HybridQueryContext;
+import org.opensearch.neuralsearch.util.NeuralSearchClusterTestUtils;
+import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
 import org.opensearch.neuralsearch.query.OpenSearchQueryTestCase;
 import org.opensearch.neuralsearch.search.collector.HybridQueryCollectorContextSpecFactory;
 import org.opensearch.search.SearchShardTarget;
@@ -109,6 +114,8 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
     public void setup() throws Exception {
         super.setUp();
         QueryCollectorContextSpecRegistry.registerFactory(new HybridQueryCollectorContextSpecFactory());
+        // every node on the version under development, so the shard check is the visitor-based one unless a test lowers it
+        NeuralSearchClusterTestUtils.setUpClusterService();
     }
 
     public void testQueryType_whenHybridQueryWithDfsQueryThenFetchSearchType_thenFail() {
@@ -2414,6 +2421,120 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
     public void testSearchWith_whenHybridNestedInLuceneFunctionScoreQuery_thenFail() {
         assertWrappedHybridQueryFails(
             hybridQuery -> new org.apache.lucene.queries.function.FunctionScoreQuery(hybridQuery, DoubleValuesSource.constant(2.0))
+        );
+    }
+
+    /**
+     * {@code MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD} has to name the first release whose shards run the
+     * visitor-based check. While that release is not out, the only version it can be is the one under development: a released
+     * version below it is one whose nodes pass the gate but run the earlier check, so an upgraded shard would refuse what they
+     * serve.
+     *
+     * <p>Deliberately fails when the branch's core version moves past the constant, which is the moment the constant has to
+     * be raised with it, unless the check shipped in that version. Delete this test in the release that ships the check: from
+     * then on the constant names a released version and {@code Version.CURRENT} is legitimately ahead of it.
+     */
+    public void testWrappedHybridRefusalMinimumVersion_isNotBehindTheVersionUnderDevelopment() {
+        assertTrue(
+            "["
+                + MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD
+                + "] is behind the version under development ["
+                + Version.CURRENT
+                + "], so it names a release that cannot contain the visitor-based wrapped hybrid check",
+            MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD.onOrAfter(Version.CURRENT)
+        );
+    }
+
+    /** The shape the gate exists for: an older shard serves a hybrid in a boosting positive clause, so a mixed cluster does too. */
+    public void testContainsWrappedHybridQuery_whenHybridInBoostingPositiveAndClusterIsMixed_thenNotFound() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(boostingPositive(simpleHybridQuery()), () -> 20));
+    }
+
+    public void testContainsWrappedHybridQuery_whenHybridInBoostingPositiveAndEveryNodeHasTheCheck_thenFound() {
+        NeuralSearchClusterTestUtils.setUpClusterService(MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD);
+        assertTrue(HybridQueryPhaseSearcher.containsWrappedHybridQuery(boostingPositive(simpleHybridQuery()), () -> 20));
+    }
+
+    /** A wrapper the earlier check already refused stays refused while the gate is closed. */
+    public void testContainsWrappedHybridQuery_whenHybridInFunctionScoreAndClusterIsMixed_thenFound() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        Query query = new BooleanQuery.Builder().add(
+            new FunctionScoreQuery(simpleHybridQuery(), (Float) null, Float.MAX_VALUE),
+            BooleanClause.Occur.SHOULD
+        ).build();
+        assertTrue(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+    }
+
+    /**
+     * The earlier check walks every query below a script_score, a nested query included, so it refuses this shape; the
+     * visitor-based check leaves a hybrid under a nested query alone (#1946). The gate keeps the earlier answer until every
+     * node has the new one.
+     */
+    public void testContainsWrappedHybridQuery_whenHybridUnderNestedInScriptScore_thenFoundOnlyWhileClusterIsMixed() {
+        Query query = new ScriptScoreQuery(
+            new OpenSearchToParentBlockJoinQuery(
+                simpleHybridQuery(),
+                new QueryBitSetProducer(new MatchAllDocsQuery()),
+                org.apache.lucene.search.join.ScoreMode.Avg,
+                "chapters"
+            ),
+            new Script("_score"),
+            mock(ScoreScript.LeafFactory.class),
+            null,
+            "test_index",
+            0,
+            Version.CURRENT
+        );
+
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertTrue(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+
+        NeuralSearchClusterTestUtils.setUpClusterService(MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD);
+        assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+    }
+
+    /**
+     * Through {@code searchWith}, on the shape the two checks disagree about: only the earlier check refuses it, so this fails
+     * if the query phase stopped asking the gate which check to run.
+     */
+    @SneakyThrows
+    public void testSearchWith_whenHybridUnderNestedInScriptScoreAndClusterIsMixed_thenFail() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertWrappedHybridQueryFails(
+            hybridQuery -> new ScriptScoreQuery(
+                new OpenSearchToParentBlockJoinQuery(
+                    hybridQuery,
+                    new QueryBitSetProducer(new MatchAllDocsQuery()),
+                    org.apache.lucene.search.join.ScoreMode.Avg,
+                    "chapters"
+                ),
+                new Script("_score"),
+                mock(ScoreScript.LeafFactory.class),
+                null,
+                "test_index",
+                0,
+                Version.CURRENT
+            )
+        );
+    }
+
+    /** Like the visitor-based check, the earlier one does not read the depth limit for a leaf query. */
+    public void testContainsWrappedHybridQuery_whenLeafQueryAndClusterIsMixed_thenDepthLimitNotRead() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), () -> {
+            throw new AssertionError("the depth limit must not be read for a leaf query");
+        }));
+    }
+
+    private static Query boostingPositive(final Query positive) {
+        return org.apache.lucene.queries.function.FunctionScoreQuery.boostByQuery(positive, new MatchNoDocsQuery(), 0.5f);
+    }
+
+    private static HybridQuery simpleHybridQuery() {
+        return new HybridQuery(
+            List.of(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT2))),
+            HybridQueryContext.builder().paginationDepth(10).build()
         );
     }
 
