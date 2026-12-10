@@ -43,6 +43,9 @@ public class HybridQueryTotalHitsThresholdIT extends BaseNeuralSearchIT {
     private static final int MAX_SLICE_COUNT = 4;
     private static final int DOCS = 24;
     private static final int BATCHES = 4;
+    private static final String WINDOW_INDEX = "test-hybrid-total-hits-threshold-window";
+    private static final int WINDOW_SIZE = 4096;
+    private static final int WINDOW_INDEX_DOCS = WINDOW_SIZE + 4;
 
     @After
     @SneakyThrows
@@ -117,9 +120,13 @@ public class HybridQueryTotalHitsThresholdIT extends BaseNeuralSearchIT {
     }
 
     private static String hybridSearch(String trackTotalHits, boolean sorted) {
+        return hybridSearchWithSort(trackTotalHits, sorted ? "[{\"" + RANK_FIELD + "\":{\"order\":\"asc\"}}]" : null);
+    }
+
+    private static String hybridSearchWithSort(String trackTotalHits, String sort) {
         return "{\"size\":3,\"_source\":false,\"track_total_hits\":"
             + trackTotalHits
-            + (sorted ? ",\"sort\":[{\"" + RANK_FIELD + "\":{\"order\":\"asc\"}}]" : "")
+            + (sort != null ? ",\"sort\":" + sort : "")
             + ",\"query\":{\"hybrid\":{\"queries\":[{\"match\":{\""
             + TEXT_FIELD
             + "\":\"spindle\"}},{\"match\":{\""
@@ -150,9 +157,13 @@ public class HybridQueryTotalHitsThresholdIT extends BaseNeuralSearchIT {
         assertEquals(RELATION_EQUAL_TO, tracked.get("relation"));
     }
 
-    @SneakyThrows
     private Map<String, Object> searchTotal(String body) {
-        Request request = new Request("POST", "/" + INDEX + "/_search");
+        return searchTotal(INDEX, body);
+    }
+
+    @SneakyThrows
+    private Map<String, Object> searchTotal(String index, String body) {
+        Request request = new Request("POST", "/" + index + "/_search");
         request.addParameter("search_pipeline", SEARCH_PIPELINE);
         request.setJsonEntity(body);
         Response response = client().performRequest(request);
@@ -207,5 +218,70 @@ public class HybridQueryTotalHitsThresholdIT extends BaseNeuralSearchIT {
         Map<String, Object> belowThreshold = searchTotal(collapsedHybridSearch(String.valueOf(DOCS - 1)));
         assertEquals(DOCS - 1, belowThreshold.get("value"));
         assertEquals(RELATION_GREATER_THAN_OR_EQUAL_TO, belowThreshold.get("relation"));
+    }
+
+    /**
+     * The collapse collectors count through one leaf at a time, so the boundary is only visible when concurrent segment
+     * search is off and the threshold is one below the number of matching documents.
+     */
+    public void testCollapse_whenConcurrentSegmentSearchOffAndTrackTotalHitsBelowMatchCount_thenGte() {
+        setConcurrentSegmentSearch(false);
+        Map<String, Object> belowThreshold = searchTotal(collapsedHybridSearch(String.valueOf(DOCS - 1)));
+        assertEquals(DOCS - 1, belowThreshold.get("value"));
+        assertEquals(RELATION_GREATER_THAN_OR_EQUAL_TO, belowThreshold.get("relation"));
+        Map<String, Object> atThreshold = searchTotal(collapsedHybridSearch(String.valueOf(DOCS)));
+        assertEquals(DOCS, atThreshold.get("value"));
+        assertEquals(RELATION_EQUAL_TO, atThreshold.get("relation"));
+    }
+
+    /**
+     * A sort by {@code _doc} lets the field sort collector terminate a leaf at the threshold. A sort by a field such as
+     * {@code rank} never does, because the index has no index sort.
+     */
+    public void testFieldSortCollector_whenSortByDocAndTrackTotalHitsBelowMatchCount_thenGte() {
+        setConcurrentSegmentSearch(false);
+        Map<String, Object> belowThreshold = searchTotal(hybridSearchWithSort(String.valueOf(DOCS - 1), "[\"_doc\"]"));
+        assertEquals(DOCS - 1, belowThreshold.get("value"));
+        assertEquals(RELATION_GREATER_THAN_OR_EQUAL_TO, belowThreshold.get("relation"));
+        Map<String, Object> atThreshold = searchTotal(hybridSearchWithSort(String.valueOf(DOCS), "[\"_doc\"]"));
+        assertEquals(DOCS, atThreshold.get("value"));
+        assertEquals(RELATION_EQUAL_TO, atThreshold.get("relation"));
+    }
+
+    /**
+     * The score collector counts a whole window of documents before it checks the threshold, so the boundary only shows
+     * once a single segment holds more documents than the window. One segment of same-score documents is the smallest
+     * setup for that: a threshold equal to the window size must give gte when more documents match.
+     */
+    @SneakyThrows
+    public void testScoreCollector_whenOneSegmentHoldsMoreDocsThanWindowSize_thenGteAtWindowSize() {
+        setConcurrentSegmentSearch(false);
+        createIndexWithConfiguration(
+            WINDOW_INDEX,
+            "{\"settings\":{\"number_of_shards\":1,\"number_of_replicas\":0},\"mappings\":{\"properties\":{\""
+                + TEXT_FIELD
+                + "\":{\"type\":\"text\"}}}}",
+            ""
+        );
+        StringBuilder bulk = new StringBuilder();
+        for (int i = 1; i <= WINDOW_INDEX_DOCS; i++) {
+            bulk.append("{\"index\":{\"_index\":\"").append(WINDOW_INDEX).append("\",\"_id\":\"").append(i).append("\"}}\n");
+            bulk.append("{\"").append(TEXT_FIELD).append("\":\"spindle\"}\n");
+        }
+        Request bulkRequest = new Request("POST", "/_bulk");
+        bulkRequest.addParameter("refresh", "true");
+        bulkRequest.setJsonEntity(bulk.toString());
+        assertEquals(RestStatus.OK, RestStatus.fromCode(client().performRequest(bulkRequest).getStatusLine().getStatusCode()));
+        Request forceMerge = new Request("POST", "/" + WINDOW_INDEX + "/_forcemerge");
+        forceMerge.addParameter("max_num_segments", "1");
+        client().performRequest(forceMerge);
+
+        try {
+            Map<String, Object> total = searchTotal(WINDOW_INDEX, hybridSearch(String.valueOf(WINDOW_SIZE), false));
+            assertEquals(WINDOW_SIZE, total.get("value"));
+            assertEquals(RELATION_GREATER_THAN_OR_EQUAL_TO, total.get("relation"));
+        } finally {
+            deleteIndex(WINDOW_INDEX);
+        }
     }
 }
