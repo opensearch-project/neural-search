@@ -30,7 +30,8 @@ import lombok.extern.log4j.Log4j2;
  * <p>Known to differ from the visitor-based check in both directions: it does not descend into Lucene's
  * {@code FunctionScoreQuery}, which a {@code boosting} query builds, so a hybrid in a {@code boosting} positive clause is not
  * found; and below a {@link ScriptScoreQuery} it walks every query a visitor reaches, so a hybrid under a {@code nested}
- * query there is found.
+ * query there is found. The same gate also keeps a top-level hybrid's sub-queries unchecked below their own type, as before
+ * (see {@code HybridQueryPhaseSearcher#containsHybridWrappedInSubQuery}).
  *
  * <p>Delete it, with the gate, once no supported rolling upgrade starts from a release before the gate's.
  */

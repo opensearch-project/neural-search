@@ -71,6 +71,9 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
             validateHybridQuerySearchType(searchContext.searchType());
             phaseQuery = extractHybridQuery(searchContext, query);
             validateHybridQuery((HybridQuery) phaseQuery);
+            if (containsHybridWrappedInSubQuery((HybridQuery) phaseQuery, () -> getMaxDepthLimit(searchContext))) {
+                throw new IllegalArgumentException(HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE);
+            }
         }
         return super.searchWith(searchContext, searcher, phaseQuery, collectors, hasFilterCollector, hasTimeout);
     }
@@ -126,6 +129,32 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
             return containsHybridQuery(query, maxDepth);
         }
         return LegacyWrappedHybridQueryCheck.containsHybridQuery(query, maxDepth);
+    }
+
+    /**
+     * Whether a sub-query of a top-level hybrid query holds another {@link HybridQuery} inside a wrapper, such as
+     * {@code hybrid{queries: [function_score{hybrid}]}} or {@code hybrid{queries: [boosting{positive: hybrid}]}}. The inner
+     * hybrid would run as a plain disjunction of its sub-queries, without normalization. A hybrid that is itself a sub-query is
+     * refused before this by {@code HybridQueryUtil#validateHybridQuery}, with its own message.
+     *
+     * <p>Each sub-query is checked with {@link #containsHybridQuery}, so the same wrappers are and are not looked into as for
+     * a query that is not a hybrid: a hybrid under a {@code nested} sub-query is left alone. Only once every node in the
+     * cluster runs the release that ships this check
+     * ({@link MinClusterVersionUtil#MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD}): a shard of an earlier release
+     * checks only the sub-queries themselves and serves these shapes, so refusing them on an upgraded shard of the same search
+     * would answer with a 200 carrying failed shards and part of the hits.
+     */
+    @VisibleForTesting
+    static boolean containsHybridWrappedInSubQuery(final HybridQuery hybridQuery, final IntSupplier maxDepth) {
+        if (MinClusterVersionUtil.isClusterOnOrAfterMinReqVersionForWrappedHybridRefusalOnShard() == false) {
+            return false;
+        }
+        for (Query subQuery : hybridQuery.getSubQueries()) {
+            if (containsHybridQuery(subQuery, maxDepth)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

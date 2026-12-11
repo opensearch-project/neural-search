@@ -55,6 +55,8 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
     private static final String DOC_TEXT_1 = "Hello world";
     private static final String DOC_TEXT_2 = "Hi to this place";
     private static final String EXPECTED_ERROR = "hybrid query must be a top level query and cannot be wrapped into other queries";
+    private static final String EXPECTED_DEFAULT_FUSION_NESTING_ERROR =
+        "a [hybrid] query without [fusion] cannot be nested in a [hybrid] query with [fusion]";
 
     private final float[] testVector1 = createRandomVector(TEST_DIMENSION);
     private final float[] testVector2 = createRandomVector(TEST_DIMENSION);
@@ -307,6 +309,65 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         topLevelHybrid.add(boosting(matchText(), createSimpleHybridQuery()));
         topLevelHybrid.add(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT_2));
         assertNestedHybridBlockedOnCoordinator(topLevelHybrid);
+    }
+
+    // A classic hybrid wrapped one level down, inside the request's own top-level hybrid (review #5). With a normalization
+    // pipeline the request runs in classic mode and the shard refuses it; without one it runs with the default fusion, whose
+    // rewrite refuses a classic hybrid nested in it.
+
+    @SneakyThrows
+    public void testNestedHybrid_whenTopLevelHybridHoldsFunctionScoreHybridWithPipeline_thenFailOnShard() {
+        initializeIndexIfNotExist();
+        createSearchPipelineWithResultsPostProcessor(SEARCH_PIPELINE);
+        assertBlockedOnShard(
+            searchRequestFor(
+                topLevelHybridHolding(QueryBuilders.functionScoreQuery(createSimpleHybridQuery())),
+                TEST_INDEX,
+                SEARCH_PIPELINE
+            )
+        );
+    }
+
+    @SneakyThrows
+    public void testNestedHybrid_whenTopLevelHybridHoldsFunctionScoreHybridWithoutPipeline_thenFailInDefaultFusion() {
+        assertBlockedByDefaultFusion(
+            searchRequestFor(topLevelHybridHolding(QueryBuilders.functionScoreQuery(createSimpleHybridQuery())), TEST_INDEX, null)
+        );
+    }
+
+    @SneakyThrows
+    public void testNestedHybrid_whenTopLevelHybridHoldsBoostingPositiveHybridWithPipeline_thenFailOnShard() {
+        initializeIndexIfNotExist();
+        createSearchPipelineWithResultsPostProcessor(SEARCH_PIPELINE);
+        assertBlockedOnShard(
+            searchRequestFor(topLevelHybridHolding(boosting(createSimpleHybridQuery(), matchText())), TEST_INDEX, SEARCH_PIPELINE)
+        );
+    }
+
+    @SneakyThrows
+    public void testNestedHybrid_whenTopLevelHybridHoldsBoostingPositiveHybridWithoutPipeline_thenFailInDefaultFusion() {
+        assertBlockedByDefaultFusion(
+            searchRequestFor(topLevelHybridHolding(boosting(createSimpleHybridQuery(), matchText())), TEST_INDEX, null)
+        );
+    }
+
+    private HybridQueryBuilder topLevelHybridHolding(QueryBuilder wrappedHybrid) {
+        HybridQueryBuilder topLevelHybrid = new HybridQueryBuilder();
+        topLevelHybrid.add(wrappedHybrid);
+        topLevelHybrid.add(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT_2));
+        return topLevelHybrid;
+    }
+
+    /**
+     * Refused on the coordinating node by the default-fusion rewrite: a classic hybrid with no normalization pipeline runs in
+     * fusion mode, which does not allow a classic hybrid nested in it.
+     */
+    @SneakyThrows
+    private void assertBlockedByDefaultFusion(Request request) {
+        initializeIndexIfNotExist();
+        Map<String, Object> error = expectError(request);
+        assertEquals("illegal_argument_exception", error.get("type"));
+        org.hamcrest.MatcherAssert.assertThat((String) error.get("reason"), containsString(EXPECTED_DEFAULT_FUSION_NESTING_ERROR));
     }
 
     @SneakyThrows

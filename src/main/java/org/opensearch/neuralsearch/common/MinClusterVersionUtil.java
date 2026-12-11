@@ -48,12 +48,13 @@ public final class MinClusterVersionUtil {
     public static final Version MINIMAL_SUPPORTED_VERSION_SCORE_AND_FIELD_SORT_IN_HYBRID_QUERY = Version.V_3_11_0;
     // The release whose shards check for a wrapped classic hybrid through Lucene's QueryVisitor instead of a list of wrapper
     // types. The two checks differ both ways: the new one refuses a hybrid in a boosting query's positive clause, which the
-    // list did not reach, and serves one under a nested query inside a script_score, which the list refused. Until every node
-    // runs this release, an upgraded shard keeps the earlier check (LegacyWrappedHybridQueryCheck), the one 3.6 to 3.10 ship:
-    // one search spans shards on nodes of both releases, and a shard that refused what another still serves would answer with
-    // a 200 carrying failed shards and part of the hits. Applied by the node serving the shard; the coordinating node's
-    // refusal of a hybrid in a boosting query's negative clause is not gated, since it decides the whole request on one node.
-    // Held to by
+    // list did not reach, and a hybrid wrapped inside a sub-query of a top-level hybrid, where the earlier release looked only
+    // at the sub-queries themselves; and it serves one under a nested query inside a script_score, which the list refused.
+    // Until every node runs this release, an upgraded shard keeps the earlier check (LegacyWrappedHybridQueryCheck), the one
+    // 3.6 to 3.10 ship: one search spans shards on nodes of both releases, and a shard that refused what another still serves
+    // would answer with a 200 carrying failed shards and part of the hits. Applied by the node serving the shard; the
+    // coordinating node's refusal of a hybrid in a boosting query's negative clause is not gated, since it decides the whole
+    // request on one node. Held to by
     // HybridQueryPhaseSearcherTests#testWrappedHybridRefusalMinimumVersion_isNotBehindTheVersionUnderDevelopment, and across a
     // real mixed cluster by the rolling-upgrade HybridSearchWrappedHybridRefusalIT.
     public static final Version MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD = Version.V_3_11_0;

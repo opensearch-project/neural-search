@@ -1472,6 +1472,8 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         Settings settings = Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, Integer.toString(1)).build();
         IndexSettings indexSettings = new IndexSettings(indexMetadata, settings);
         when(mockQueryShardContext.getIndexSettings()).thenReturn(indexSettings);
+        // the hybrid path reads the depth limit once a sub-query is a wrapper, as DLS makes each of them
+        when(searchContext.getQueryShardContext()).thenReturn(mockQueryShardContext);
 
         LinkedList<QueryCollectorContext> collectors = new LinkedList<>();
         boolean hasFilterCollector = randomBoolean();
@@ -1700,6 +1702,8 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         Settings settings = Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, Integer.toString(1)).build();
         IndexSettings indexSettings = new IndexSettings(indexMetadata, settings);
         when(mockQueryShardContext.getIndexSettings()).thenReturn(indexSettings);
+        // the hybrid path reads the depth limit once a sub-query is a wrapper, as DLS makes each of them
+        when(searchContext.getQueryShardContext()).thenReturn(mockQueryShardContext);
 
         LinkedList<QueryCollectorContext> collectors = new LinkedList<>();
         boolean hasFilterCollector = randomBoolean();
@@ -2525,6 +2529,59 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), () -> {
             throw new AssertionError("the depth limit must not be read for a leaf query");
         }));
+    }
+
+    // A hybrid wrapped inside a sub-query of a top-level hybrid (review #5)
+
+    public void testContainsHybridWrappedInSubQuery_whenFunctionScoreHoldsHybrid_thenFound() {
+        HybridQuery query = hybridHolding(new FunctionScoreQuery(simpleHybridQuery(), (Float) null, Float.MAX_VALUE));
+        assertTrue(HybridQueryPhaseSearcher.containsHybridWrappedInSubQuery(query, () -> 20));
+    }
+
+    public void testContainsHybridWrappedInSubQuery_whenBoostingPositiveHoldsHybrid_thenFound() {
+        assertTrue(
+            HybridQueryPhaseSearcher.containsHybridWrappedInSubQuery(hybridHolding(boostingPositive(simpleHybridQuery())), () -> 20)
+        );
+    }
+
+    /** A hybrid under a nested sub-query is left alone, as under a nested query anywhere else (#1946). */
+    public void testContainsHybridWrappedInSubQuery_whenNestedHoldsHybrid_thenNotFound() {
+        HybridQuery query = hybridHolding(
+            new OpenSearchToParentBlockJoinQuery(
+                simpleHybridQuery(),
+                new QueryBitSetProducer(new MatchAllDocsQuery()),
+                org.apache.lucene.search.join.ScoreMode.Avg,
+                "chapters"
+            )
+        );
+        assertFalse(HybridQueryPhaseSearcher.containsHybridWrappedInSubQuery(query, () -> 20));
+    }
+
+    /** Leaf sub-queries, the usual shape, hold nothing, so the depth limit is not even read. */
+    public void testContainsHybridWrappedInSubQuery_whenSubQueriesAreLeaves_thenNotFound() {
+        assertFalse(HybridQueryPhaseSearcher.containsHybridWrappedInSubQuery(simpleHybridQuery(), () -> {
+            throw new AssertionError("the depth limit must not be read for leaf sub-queries");
+        }));
+    }
+
+    /** A shard of an earlier release checks only the sub-queries themselves, so a mixed cluster keeps serving this shape. */
+    public void testContainsHybridWrappedInSubQuery_whenClusterIsMixed_thenNotFound() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        HybridQuery query = hybridHolding(new FunctionScoreQuery(simpleHybridQuery(), (Float) null, Float.MAX_VALUE));
+        assertFalse(HybridQueryPhaseSearcher.containsHybridWrappedInSubQuery(query, () -> 20));
+    }
+
+    /** Through searchWith: the top-level hybrid path refuses a hybrid wrapped in one of its sub-queries. */
+    @SneakyThrows
+    public void testSearchWith_whenTopLevelHybridHoldsFunctionScoreHybrid_thenFail() {
+        assertWrappedHybridQueryFails(hybridQuery -> hybridHolding(new FunctionScoreQuery(hybridQuery, (Float) null, Float.MAX_VALUE)));
+    }
+
+    private static HybridQuery hybridHolding(final Query subQuery) {
+        return new HybridQuery(
+            List.of(subQuery, new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT2))),
+            HybridQueryContext.builder().paginationDepth(10).build()
+        );
     }
 
     private static Query boostingPositive(final Query positive) {
