@@ -13,6 +13,7 @@ import java.util.Objects;
 import java.util.Set;
 
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.neuralsearch.search.explain.FusedDocExplanations;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 
@@ -33,9 +34,12 @@ import org.opensearch.search.SearchHits;
  * direct leg of an enclosing one: its leg sub-search is a request of its own, so the enclosing fusion is handed the nested
  * ranking alone rather than Tail-only documents at score {@code 0} whose order says nothing about relevance.
  *
- * <p>Membership is decided by {@code _index} plus {@code _id}, the key fusion ranked by. Fused mode refuses
- * {@code stored_fields: "_none_"}, the one request shape whose hits carry no {@code _id}; should a hit still arrive
- * without either, membership cannot be decided and the page is returned as round 2 produced it.
+ * <p>Membership is decided by {@code _index}, {@code _id} and shard number, the key fusion ranks by. Under custom routing
+ * the same {@code _id} can be two documents on two shards of one index (#1952), and when only one of them was ranked the
+ * other is trimmed like any Tail-only document. When the window carries no shard numbers, or a hit carries no shard, that
+ * hit's membership falls back to {@code _index} plus {@code _id}. Fused mode refuses {@code stored_fields: "_none_"}, the
+ * one request shape whose hits carry no {@code _id}; should a hit still arrive without an {@code _index} or {@code _id},
+ * membership cannot be decided and the page is returned as round 2 produced it.
  *
  * <p>Search pipeline response processors run before this, on round 2's page: they still see a page past the ranked
  * window filled with Tail-only documents. A chain that reorders and then truncates (an oversampling request processor
@@ -52,20 +56,40 @@ import org.opensearch.search.SearchHits;
  */
 public final class FusedRankedPageTrimmer {
 
-    private volatile Map<String, Set<String>> rankedIdsByIndex;
+    private volatile Ranked ranked;
 
-    /** Receives the ranked window as parallel {@code _index}/{@code _id} arrays, in rank order. */
+    /** The ranked window: {@code _id}s by {@code _index}, and the fusion keys with shard numbers when those are known. */
+    private record Ranked(Map<String, Set<String>> idsByIndex, Set<String> keysWithShard) {
+        boolean contains(final SearchHit hit) {
+            if (Objects.nonNull(keysWithShard) && Objects.nonNull(hit.getShard())) {
+                return keysWithShard.contains(FusedDocExplanations.documentKey(hit));
+            }
+            Set<String> ids = idsByIndex.get(hit.getIndex());
+            return Objects.nonNull(ids) && ids.contains(hit.getId());
+        }
+    }
+
+    /** Receives the ranked window as parallel {@code _index}/{@code _id}/shard arrays, in rank order. */
     public interface RankedDocsConsumer {
-        void accept(String[] indices, String[] ids);
+        /** {@code shards} may be {@code null}: membership is then decided by {@code _index} plus {@code _id}. */
+        void accept(String[] indices, String[] ids, int[] shards);
+
+        default void accept(String[] indices, String[] ids) {
+            accept(indices, ids, null);
+        }
     }
 
     public RankedDocsConsumer consumer() {
-        return (indices, ids) -> {
+        return (indices, ids, shards) -> {
             Map<String, Set<String>> byIndex = new HashMap<>();
+            Set<String> keysWithShard = Objects.isNull(shards) ? null : new HashSet<>();
             for (int i = 0; i < ids.length; i++) {
                 byIndex.computeIfAbsent(indices[i], index -> new HashSet<>()).add(ids[i]);
+                if (Objects.nonNull(keysWithShard)) {
+                    keysWithShard.add(FusedDocExplanations.documentKey(indices[i], ids[i], shards[i]));
+                }
             }
-            rankedIdsByIndex = byIndex;
+            ranked = new Ranked(byIndex, keysWithShard);
         };
     }
 
@@ -78,7 +102,7 @@ public final class FusedRankedPageTrimmer {
      * {@link FusedResponseRebuilder#carriesOnlyCoreFields}.
      */
     public SearchResponse getMergedResponse(final SearchResponse response) {
-        Map<String, Set<String>> ranked = rankedIdsByIndex;
+        Ranked ranked = this.ranked;
         SearchHits hits = response.getHits();
         if (Objects.isNull(ranked) || Objects.isNull(hits) || FusedResponseRebuilder.carriesOnlyCoreFields(response) == false) {
             return response;
@@ -95,8 +119,7 @@ public final class FusedRankedPageTrimmer {
         List<SearchHit> kept = new ArrayList<>(page.length);
         List<Object> keptCollapseValues = new ArrayList<>(page.length);
         for (int i = 0; i < page.length; i++) {
-            Set<String> ids = ranked.get(page[i].getIndex());
-            if (Objects.nonNull(ids) && ids.contains(page[i].getId())) {
+            if (ranked.contains(page[i])) {
                 kept.add(page[i]);
                 if (parallelCollapseValues) {
                     keptCollapseValues.add(collapseValues[i]);
