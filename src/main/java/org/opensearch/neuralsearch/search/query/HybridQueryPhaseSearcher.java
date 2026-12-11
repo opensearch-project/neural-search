@@ -15,6 +15,7 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
+import org.opensearch.common.lucene.search.function.ScriptScoreQuery;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
@@ -164,13 +165,15 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
      * {@code ConstantScoreQuery}, {@code BoostQuery} and {@code ScriptScoreQuery} among them. The depth limit is read only
      * when the walk reaches a wrapper below the query itself, so a leaf query or a bool of leaves does not pay for it.
      *
-     * <p>Not found here:
+     * <p>Below a {@code script_score} query everything a visitor reaches is looked into, without a depth limit, as the 3.6 to
+     * 3.10 check does, so nothing it refuses there is served now. Elsewhere, not found here:
      * <ul>
      *   <li>A hybrid under a {@code nested} query: {@link OpenSearchToParentBlockJoinQuery} is not descended into, because a
      *       hybrid under a nested query is a supported scorer path (#1946). Lucene's own block-join queries are leaves to a
      *       visitor.</li>
      *   <li>A hybrid in a {@code neural_sparse} query's filter: {@link SparseVectorQuery} is not descended into. A filter only
-     *       selects documents, and a {@code knn} or {@code neural_knn} query does not hand its filter to a visitor either.</li>
+     *       selects documents, and a {@code knn} or {@code neural_knn} query does not hand its filter to a visitor either.
+     *       The 3.6 to 3.10 check does not look into either of these outside a {@code script_score}.</li>
      *   <li>A hybrid in the {@code negative} clause of a {@code boosting} query. Lucene's
      *       {@link org.apache.lucene.queries.function.FunctionScoreQuery}, which {@code boosting} builds, visits only the
      *       positive query: the negative one is held in a {@code DoubleValuesSource}. {@code HybridQuerySearchRequestFilter}
@@ -217,6 +220,13 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
                         found = true;
                         return EMPTY_VISITOR;
                     }
+                    if (subParent instanceof ScriptScoreQuery) {
+                        if (subParent != parent && level + 1 > maxDepth()) {
+                            log.error("reached max nested query limit while checking for hybrid query");
+                            return EMPTY_VISITOR;
+                        }
+                        return everythingBelowScriptScore;
+                    }
                     if (subParent instanceof OpenSearchToParentBlockJoinQuery || subParent instanceof SparseVectorQuery) {
                         return EMPTY_VISITOR;
                     }
@@ -231,6 +241,26 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
                 }
             };
         }
+
+        /**
+         * Below a {@link ScriptScoreQuery}, every query a visitor reaches is looked into, {@code nested} and
+         * {@code neural_sparse} filters included, and without a depth limit. That is what the 3.6 to 3.10 check does there
+         * ({@link LegacyWrappedHybridQueryCheck}), so a hybrid it refuses below a {@code script_score}, such as
+         * {@code script_score > nested > hybrid}, stays refused rather than being served once every node runs this release.
+         */
+        private final QueryVisitor everythingBelowScriptScore = new QueryVisitor() {
+            @Override
+            public QueryVisitor getSubVisitor(final BooleanClause.Occur occur, final Query subParent) {
+                if (found) {
+                    return EMPTY_VISITOR;
+                }
+                if (subParent instanceof HybridQuery) {
+                    found = true;
+                    return EMPTY_VISITOR;
+                }
+                return this;
+            }
+        };
     }
 
     private int getMaxDepthLimit(final SearchContext searchContext) {

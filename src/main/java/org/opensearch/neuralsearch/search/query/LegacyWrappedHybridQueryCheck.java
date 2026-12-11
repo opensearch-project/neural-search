@@ -27,11 +27,11 @@ import lombok.extern.log4j.Log4j2;
  * upgrade from one already changed what a shard refuses before this gate existed, and the gate does not change that. Only the
  * depth limit is passed as a supplier, read when the check reaches a compound query as before.
  *
- * <p>Known to differ from the visitor-based check in both directions: it does not descend into Lucene's
- * {@code FunctionScoreQuery}, which a {@code boosting} query builds, so a hybrid in a {@code boosting} positive clause is not
- * found; and below a {@link ScriptScoreQuery} it walks every query a visitor reaches, so a hybrid under a {@code nested}
- * query there is found. The same gate also keeps a top-level hybrid's sub-queries unchecked below their own type, as before
- * (see {@code HybridQueryPhaseSearcher#containsHybridWrappedInSubQuery}).
+ * <p>The visitor-based check refuses everything this one refuses, including what this one finds by walking every query
+ * below a {@link ScriptScoreQuery}, and more: this one does not descend into Lucene's {@code FunctionScoreQuery}, which a
+ * {@code boosting} query builds, so a hybrid in a {@code boosting} positive clause is not found here. The same gate also keeps
+ * a top-level hybrid's sub-queries unchecked below their own type, as before (see
+ * {@code HybridQueryPhaseSearcher#containsHybridWrappedInSubQuery}).
  *
  * <p>Delete it, with the gate, once no supported rolling upgrade starts from a release before the gate's.
  */

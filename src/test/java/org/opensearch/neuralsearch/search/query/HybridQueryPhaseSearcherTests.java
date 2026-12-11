@@ -85,6 +85,9 @@ import org.opensearch.neuralsearch.query.HybridQuery;
 import org.opensearch.neuralsearch.query.HybridQueryBuilder;
 import org.opensearch.neuralsearch.query.HybridQueryContext;
 import org.opensearch.neuralsearch.util.NeuralSearchClusterTestUtils;
+import org.opensearch.neuralsearch.sparse.data.SparseVector;
+import org.opensearch.neuralsearch.sparse.query.SparseQueryContext;
+import org.opensearch.neuralsearch.sparse.query.SparseVectorQuery;
 import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
 import org.opensearch.neuralsearch.query.OpenSearchQueryTestCase;
 import org.opensearch.neuralsearch.search.collector.HybridQueryCollectorContextSpecFactory;
@@ -2471,56 +2474,52 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
     }
 
     /**
-     * The earlier check walks every query below a script_score, a nested query included, so it refuses this shape; the
-     * visitor-based check leaves a hybrid under a nested query alone (#1946). The gate keeps the earlier answer until every
-     * node has the new one.
+     * Below a script_score everything is looked into, nested and neural_sparse filters included, as the earlier check does,
+     * so these shapes are refused whether or not every node has the visitor-based check: nothing refused before is served.
      */
-    public void testContainsWrappedHybridQuery_whenHybridUnderNestedInScriptScore_thenFoundOnlyWhileClusterIsMixed() {
-        Query query = new ScriptScoreQuery(
-            new OpenSearchToParentBlockJoinQuery(
-                simpleHybridQuery(),
-                new QueryBitSetProducer(new MatchAllDocsQuery()),
-                org.apache.lucene.search.join.ScoreMode.Avg,
-                "chapters"
-            ),
-            new Script("_score"),
-            mock(ScoreScript.LeafFactory.class),
-            null,
-            "test_index",
-            0,
-            Version.CURRENT
-        );
-
+    public void testContainsWrappedHybridQuery_whenHybridUnderNestedInScriptScore_thenFoundWhetherOrNotClusterIsMixed() {
+        Query query = scriptScore(nested(simpleHybridQuery()));
         NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
         assertTrue(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
-
         NeuralSearchClusterTestUtils.setUpClusterService(MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD);
-        assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+        assertTrue(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+    }
+
+    public void testContainsWrappedHybridQuery_whenHybridInNeuralSparseFilterInScriptScore_thenFoundWhetherOrNotClusterIsMixed() {
+        Query query = scriptScore(neuralSparseFilteredBy(simpleHybridQuery()));
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertTrue(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+        NeuralSearchClusterTestUtils.setUpClusterService(MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD);
+        assertTrue(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+    }
+
+    /** Outside a script_score, a hybrid under nested or in a neural_sparse filter is left alone, as the earlier check does. */
+    public void testContainsWrappedHybridQuery_whenHybridUnderNestedOrInNeuralSparseFilterInBool_thenNotFound() {
+        Query nestedInBool = new BooleanQuery.Builder().add(nested(simpleHybridQuery()), BooleanClause.Occur.SHOULD)
+            .add(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), BooleanClause.Occur.SHOULD)
+            .build();
+        Query sparseInBool = new BooleanQuery.Builder().add(neuralSparseFilteredBy(simpleHybridQuery()), BooleanClause.Occur.SHOULD)
+            .add(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), BooleanClause.Occur.SHOULD)
+            .build();
+        assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(nestedInBool, () -> 20));
+        assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(sparseInBool, () -> 20));
+    }
+
+    /** Through searchWith, the script_score rule refuses a hybrid under nested there once every node has the new check. */
+    @SneakyThrows
+    public void testSearchWith_whenHybridUnderNestedInScriptScore_thenFail() {
+        assertWrappedHybridQueryFails(hybridQuery -> scriptScore(nested(hybridQuery)));
     }
 
     /**
-     * Through {@code searchWith}, on the shape the two checks disagree about: only the earlier check refuses it, so this fails
-     * if the query phase stopped asking the gate which check to run.
+     * Through searchWith while the cluster is mixed: the earlier check serves a top-level hybrid holding function_score{hybrid},
+     * so this fails if the query phase stopped asking the gate which check to run (the open-gate twin is
+     * testSearchWith_whenTopLevelHybridHoldsFunctionScoreHybrid_thenFail).
      */
     @SneakyThrows
-    public void testSearchWith_whenHybridUnderNestedInScriptScoreAndClusterIsMixed_thenFail() {
+    public void testSearchWith_whenTopLevelHybridHoldsFunctionScoreHybridAndClusterIsMixed_thenRuns() {
         NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
-        assertWrappedHybridQueryFails(
-            hybridQuery -> new ScriptScoreQuery(
-                new OpenSearchToParentBlockJoinQuery(
-                    hybridQuery,
-                    new QueryBitSetProducer(new MatchAllDocsQuery()),
-                    org.apache.lucene.search.join.ScoreMode.Avg,
-                    "chapters"
-                ),
-                new Script("_score"),
-                mock(ScoreScript.LeafFactory.class),
-                null,
-                "test_index",
-                0,
-                Version.CURRENT
-            )
-        );
+        searchWithWrappedHybridQuery(hybridQuery -> hybridHolding(new FunctionScoreQuery(hybridQuery, (Float) null, Float.MAX_VALUE)));
     }
 
     /** Like the visitor-based check, the earlier one does not read the depth limit for a leaf query. */
@@ -2577,6 +2576,37 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         assertWrappedHybridQueryFails(hybridQuery -> hybridHolding(new FunctionScoreQuery(hybridQuery, (Float) null, Float.MAX_VALUE)));
     }
 
+    private static Query scriptScore(final Query subQuery) {
+        return new ScriptScoreQuery(
+            subQuery,
+            new Script("_score"),
+            mock(ScoreScript.LeafFactory.class),
+            null,
+            "test_index",
+            0,
+            Version.CURRENT
+        );
+    }
+
+    private static Query nested(final Query childQuery) {
+        return new OpenSearchToParentBlockJoinQuery(
+            childQuery,
+            new QueryBitSetProducer(new MatchAllDocsQuery()),
+            org.apache.lucene.search.join.ScoreMode.Avg,
+            "chapters"
+        );
+    }
+
+    private static Query neuralSparseFilteredBy(final Query filter) {
+        return SparseVectorQuery.builder()
+            .queryVector(mock(SparseVector.class))
+            .queryContext(mock(SparseQueryContext.class))
+            .fieldName("sparse_field")
+            .fallbackQuery(new MatchNoDocsQuery())
+            .filter(filter)
+            .build();
+    }
+
     private static HybridQuery hybridHolding(final Query subQuery) {
         return new HybridQuery(
             List.of(subQuery, new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT2))),
@@ -2595,7 +2625,16 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         );
     }
 
-    private void assertWrappedHybridQueryFails(final Function<Query, Query> wrapper) throws IOException {
+    private void assertWrappedHybridQueryFails(final Function<Query, Query> wrapper) {
+        IllegalArgumentException exception = expectThrows(IllegalArgumentException.class, () -> searchWithWrappedHybridQuery(wrapper));
+        org.hamcrest.MatcherAssert.assertThat(
+            exception.getMessage(),
+            containsString("hybrid query must be a top level query and cannot be wrapped into other queries")
+        );
+    }
+
+    /** Runs {@code searchWith} on a one-document index with the query {@code wrapper} builds around a two-clause hybrid. */
+    private void searchWithWrappedHybridQuery(final Function<Query, Query> wrapper) throws IOException {
         HybridQueryPhaseSearcher hybridQueryPhaseSearcher = new HybridQueryPhaseSearcher();
         QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
         when(mockQueryShardContext.index()).thenReturn(dummyIndex);
@@ -2656,23 +2695,10 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         Query query = wrapper.apply(queryBuilder.toQuery(mockQueryShardContext));
         when(searchContext.query()).thenReturn(query);
 
-        IllegalArgumentException exception = expectThrows(
-            IllegalArgumentException.class,
-            () -> hybridQueryPhaseSearcher.searchWith(
-                searchContext,
-                contextIndexSearcher,
-                query,
-                collectors,
-                hasFilterCollector,
-                hasTimeout
-            )
-        );
-
-        org.hamcrest.MatcherAssert.assertThat(
-            exception.getMessage(),
-            containsString("hybrid query must be a top level query and cannot be wrapped into other queries")
-        );
-
-        releaseResources(directory, w, reader);
+        try {
+            hybridQueryPhaseSearcher.searchWith(searchContext, contextIndexSearcher, query, collectors, hasFilterCollector, hasTimeout);
+        } finally {
+            releaseResources(directory, w, reader);
+        }
     }
 }
