@@ -20,7 +20,12 @@ import java.util.Set;
 import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.TotalHits;
 import org.mockito.ArgumentCaptor;
+import org.opensearch.action.admin.indices.validate.query.ValidateQueryAction;
+import org.opensearch.action.admin.indices.validate.query.ValidateQueryRequest;
+import org.opensearch.action.admin.indices.validate.query.ValidateQueryResponse;
 import org.opensearch.action.bulk.BulkAction;
+import org.opensearch.action.explain.ExplainAction;
+import org.opensearch.action.explain.ExplainRequest;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchRequest;
@@ -35,6 +40,7 @@ import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.MatchQueryBuilder;
 import org.opensearch.neuralsearch.query.HybridQueryBuilder;
@@ -140,6 +146,219 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         searchRequest.searchType(SearchType.DFS_QUERY_THEN_FETCH);
         filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
         verify(listener).onFailure(any(IllegalArgumentException.class));
+    }
+
+    public void testApply_whenCollapseInnerHitsExpansionWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        BoolQueryBuilder groupQuery = QueryBuilders.boolQuery().must(hybridQuery).filter(new MatchQueryBuilder("group", "one"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(groupQuery));
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    public void testApply_whenNestedQueryWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("nested.field", "value"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.nestedQuery("nested", hybridQuery, org.apache.lucene.search.join.ScoreMode.Max))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    /** Every wrapper other than a boosting negative clause is left to the shard-side check, which sees the Lucene query. */
+    public void testApply_whenBoolOrBoostingPositiveWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        for (QueryBuilder wrapper : List.of(
+            QueryBuilders.boolQuery().must(hybridQuery),
+            QueryBuilders.boostingQuery(hybridQuery, new MatchAllQueryBuilder()).negativeBoost(0.5f)
+        )) {
+            SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(wrapper));
+            Task task = mock(Task.class);
+            ActionListener<ActionResponse> listener = mock(ActionListener.class);
+            ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+            filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+            verify(listener, never()).onFailure(any());
+            verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+        }
+    }
+
+    public void testApply_whenBoostingNegativeContainsClassicHybrid_thenFails() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.boostingQuery(new MatchAllQueryBuilder(), hybridQuery).negativeBoost(0.5f))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        ArgumentCaptor<Exception> failure = ArgumentCaptor.forClass(Exception.class);
+        verify(listener).onFailure(failure.capture());
+        assertThat(failure.getValue().getMessage(), containsString("hybrid query must be a top level query"));
+        verify(chain, never()).proceed(any(), any(), any(), any());
+    }
+
+    public void testApply_whenBoostingNegativeContainsFusedHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        hybridQuery.fusion(Map.of());
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.boostingQuery(new MatchAllQueryBuilder(), hybridQuery).negativeBoost(0.5f))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    /** The request's own classic hybrid is walked too: a boosting query among its sub-queries is as hidden from the shard. */
+    public void testApply_whenTopLevelClassicHybridHoldsBoostingNegativeHybrid_thenFails() {
+        HybridQueryBuilder innerHybrid = new HybridQueryBuilder();
+        innerHybrid.add(new MatchQueryBuilder("field", "value"));
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(QueryBuilders.boostingQuery(new MatchQueryBuilder("field", "a"), innerHybrid).negativeBoost(0.5f));
+        hybridQuery.add(new MatchQueryBuilder("field", "c"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(hybridQuery));
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener).onFailure(any(IllegalArgumentException.class));
+        verify(chain, never()).proceed(any(), any(), any(), any());
+    }
+
+    /**
+     * Decided on the request as submitted, ahead of the default fusion: that would make the top-level hybrid a fused one,
+     * which the walk does not descend into.
+     */
+    public void testApply_whenTopLevelClassicHybridRunsWithTheDefaultFusionAndHoldsBoostingNegativeHybrid_thenFails() {
+        initClusterWithPipelines(Map.of());
+        HybridQueryBuilder innerHybrid = new HybridQueryBuilder();
+        innerHybrid.add(new MatchQueryBuilder("field", "value"));
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(QueryBuilders.boostingQuery(new MatchQueryBuilder("field", "a"), innerHybrid).negativeBoost(0.5f));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(hybridQuery));
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener).onFailure(any(IllegalArgumentException.class));
+        verify(chain, never()).proceed(any(), any(), any(), any());
+    }
+
+    /** A classic hybrid nested in a fused one is left to the fused rewrite and its mixed-nesting message. */
+    public void testApply_whenFusedHybridHoldsBoostingNegativeClassicHybrid_thenProceeds() {
+        HybridQueryBuilder innerHybrid = new HybridQueryBuilder();
+        innerHybrid.add(new MatchQueryBuilder("field", "value"));
+        HybridQueryBuilder fusedHybrid = new HybridQueryBuilder();
+        fusedHybrid.add(QueryBuilders.boostingQuery(new MatchQueryBuilder("field", "a"), innerHybrid).negativeBoost(0.5f));
+        fusedHybrid.fusion(Map.of());
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.boolQuery().must(fusedHybrid))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    /** _validate/query reports the query as invalid, the way core reports a query that fails its coordinator rewrite. */
+    public void testApply_whenValidateQueryHasBoostingNegativeHybrid_thenInvalid() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        ValidateQueryRequest request = new ValidateQueryRequest("test_index").query(
+            QueryBuilders.boostingQuery(new MatchAllQueryBuilder(), hybridQuery).negativeBoost(0.5f)
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<ValidateQueryRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, ValidateQueryAction.NAME, request, listener, chain);
+
+        ArgumentCaptor<ActionResponse> response = ArgumentCaptor.forClass(ActionResponse.class);
+        verify(listener).onResponse(response.capture());
+        verify(listener, never()).onFailure(any());
+        verify(chain, never()).proceed(any(), any(), any(), any());
+        ValidateQueryResponse validateQueryResponse = (ValidateQueryResponse) response.getValue();
+        assertFalse(validateQueryResponse.isValid());
+        assertEquals(1, validateQueryResponse.getQueryExplanation().size());
+        assertThat(validateQueryResponse.getQueryExplanation().get(0).getError(), containsString("hybrid query must be a top level query"));
+    }
+
+    public void testApply_whenValidateQueryHasNoBoostingNegativeHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        ValidateQueryRequest request = new ValidateQueryRequest("test_index").query(hybridQuery);
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<ValidateQueryRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, ValidateQueryAction.NAME, request, listener, chain);
+
+        verify(listener, never()).onResponse(any());
+        verify(chain).proceed(eq(task), eq(ValidateQueryAction.NAME), same(request), same(listener));
+    }
+
+    public void testApply_whenExplainHasBoostingNegativeHybrid_thenFails() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        ExplainRequest request = new ExplainRequest("test_index", "1").query(
+            QueryBuilders.boostingQuery(new MatchAllQueryBuilder(), hybridQuery).negativeBoost(0.5f)
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<ExplainRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, ExplainAction.NAME, request, listener, chain);
+
+        ArgumentCaptor<Exception> failure = ArgumentCaptor.forClass(Exception.class);
+        verify(listener).onFailure(failure.capture());
+        assertTrue(failure.getValue() instanceof IllegalArgumentException);
+        assertThat(failure.getValue().getMessage(), containsString("hybrid query must be a top level query"));
+        verify(chain, never()).proceed(any(), any(), any(), any());
+    }
+
+    public void testApply_whenExplainHasNoBoostingNegativeHybrid_thenProceeds() {
+        ExplainRequest request = new ExplainRequest("test_index", "1").query(new MatchAllQueryBuilder());
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<ExplainRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, ExplainAction.NAME, request, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(ExplainAction.NAME), same(request), same(listener));
     }
 
     /**
