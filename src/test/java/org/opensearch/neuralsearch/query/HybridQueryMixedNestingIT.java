@@ -58,6 +58,15 @@ public class HybridQueryMixedNestingIT extends BaseNeuralSearchIT {
     }
 
     @SneakyThrows
+    public void testNesting_whenFusedHybridHoldingClassicHybridIsInsideBool_thenFailWithMixedNestingMessage() {
+        prepareIndexAndPipeline();
+        String fusedHybrid = fused(classic(SPINDLE, MOTOR), BEARING);
+        String query = "{\"bool\":{\"must\":[" + fusedHybrid + "]}}";
+
+        assertMixedNestingRejected(query, TRACK_TOTAL_HITS_FALSE, false);
+    }
+
+    @SneakyThrows
     public void testNesting_whenHybridWithoutFusionIsInsideABoolInAFusedHybridLeg_thenFail() {
         prepareIndexAndPipeline();
         String query = fused("{\"bool\":{\"must\":[" + classic(SPINDLE, MOTOR) + "]}}", BEARING);
