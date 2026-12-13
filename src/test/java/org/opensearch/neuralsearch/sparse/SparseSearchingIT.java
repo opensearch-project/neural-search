@@ -11,6 +11,7 @@ import org.junit.Before;
 import org.opensearch.client.Request;
 import org.opensearch.client.Response;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MatchQueryBuilder;
@@ -1042,6 +1043,83 @@ public class SparseSearchingIT extends SparseBaseIT {
         assertEquals(Set.of("1", "4", "7"), topThreeIds);
         assertEquals(Set.of("2", "5", "8"), middleThreeIds);
         assertEquals(Set.of("3", "6", "9"), lastThreeIds);
+    }
+
+    /**
+     * The index and query of {@link #testSearchNestedFieldWithRawSparseVectorsMultipleShard()}, searched right after the
+     * forward-index cache is cleared. Every vector the query reads then comes from the doc values in cluster order, where
+     * doc ids can go backward and parent documents have no vector. That test only reads the doc values when the cache
+     * misses by chance, which is how its CI failures happened. Lucene engine only: clear_cache skips native-engine
+     * indices, and a native search does not read the Java forward index.
+     */
+    @SuppressWarnings("unchecked")
+    public void testSearchNestedFieldWithRawSparseVectorsMultipleShard_whenForwardIndexCacheIsCold() throws Exception {
+        assumeLuceneEngine("clear_cache skips native-engine indices and a native search does not read the forward index");
+        int shards = 3;
+        int replicas = getEffectiveReplicaCount(3);
+        String nestedFieldName = "nested_data";
+        String sparseFieldName = nestedFieldName + "." + SparseEncodingProcessor.LIST_TYPE_NESTED_MAP_KEY;
+
+        createNestedSparseIndex(
+            TEST_INDEX_NAME,
+            nestedFieldName,
+            SparseEncodingProcessor.LIST_TYPE_NESTED_MAP_KEY,
+            4,
+            0.4f,
+            0.5f,
+            3,
+            shards,
+            replicas
+        );
+
+        List<List<Map<String, Float>>> documentsWithChunks = List.of(
+            List.of(Map.of("1000", 0.9f, "2000", 0.1f), Map.of("1000", 0.6f, "2000", 0.4f), Map.of("1000", 0.3f, "2000", 0.7f)),
+            List.of(Map.of("1000", 0.8f, "2000", 0.2f), Map.of("1000", 0.5f, "2000", 0.5f), Map.of("1000", 0.2f, "2000", 0.8f)),
+            List.of(Map.of("1000", 0.7f, "2000", 0.3f), Map.of("1000", 0.4f, "2000", 0.6f), Map.of("1000", 0.1f, "3000", 0.9f))
+        );
+
+        List<String> routingIds = SparseTestCommon.generateUniqueRoutingIds(shards);
+        for (int i = 0; i < shards; ++i) {
+            String payload = SparseTestCommon.prepareNestedSparseBulkIngestPayloadWithMultipleChunks(
+                TEST_INDEX_NAME,
+                nestedFieldName,
+                documentsWithChunks,
+                i * documentsWithChunks.size() + 1
+            );
+            bulkIngest(payload, null, routingIds.get(i));
+        }
+
+        forceMerge(TEST_INDEX_NAME);
+        waitForSegmentMerge(TEST_INDEX_NAME, shards, replicas);
+        assertEquals(shards * (replicas + 1), getSegmentCount(TEST_INDEX_NAME));
+        assertEquals(shards * documentsWithChunks.size(), getDocCount(TEST_INDEX_NAME));
+
+        Response clearCacheResponse = client().performRequest(new Request("POST", "/_plugins/_neural/clear_cache/" + TEST_INDEX_NAME));
+        assertEquals(RestStatus.OK, RestStatus.fromCode(clearCacheResponse.getStatusLine().getStatusCode()));
+        // A broadcast-by-node action answers 200 even when a shard copy failed to clear, which would leave that copy warm
+        Map<String, Object> clearCacheShards = (Map<String, Object>) createParser(
+            XContentType.JSON.xContent(),
+            clearCacheResponse.getEntity().getContent()
+        ).map().get("_shards");
+        assertEquals(0, clearCacheShards.get("failed"));
+        assertEquals(clearCacheShards.get("total"), clearCacheShards.get("successful"));
+
+        NeuralSparseQueryBuilder neuralSparseQueryBuilder = getNeuralSparseQueryBuilder(
+            sparseFieldName,
+            2,
+            1.0f,
+            10,
+            Map.of("1000", 1.5f, "2000", 0.5f)
+        );
+        QueryBuilder nestedQuery = QueryBuilders.nestedQuery(nestedFieldName, neuralSparseQueryBuilder, ScoreMode.Max);
+        Map<String, Object> searchResults = search(TEST_INDEX_NAME, nestedQuery, 20);
+
+        // Every parent document has a chunk with token 1000, so all 9 match, ranked as in the warm-cache test
+        assertEquals(shards * documentsWithChunks.size(), getHitCount(searchResults));
+        List<String> actualIds = getDocIDs(searchResults);
+        assertEquals(Set.of("1", "4", "7"), new HashSet<>(actualIds.subList(0, 3)));
+        assertEquals(Set.of("2", "5", "8"), new HashSet<>(actualIds.subList(3, 6)));
+        assertEquals(Set.of("3", "6", "9"), new HashSet<>(actualIds.subList(6, 9)));
     }
 
     public void testSearchNestedFieldWithModelInferencingMultipleShard() throws Exception {
