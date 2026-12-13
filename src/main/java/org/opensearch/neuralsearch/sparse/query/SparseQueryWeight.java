@@ -33,6 +33,7 @@ import org.opensearch.neuralsearch.sparse.cache.CacheKey;
 import org.opensearch.neuralsearch.sparse.cache.ForwardIndexCache;
 import org.opensearch.neuralsearch.sparse.cache.ForwardIndexCacheItem;
 import org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesPassThrough;
+import org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesResolver;
 import org.opensearch.neuralsearch.sparse.common.PredicateUtils;
 import org.opensearch.neuralsearch.sparse.common.SparseFieldUtils;
 import org.opensearch.neuralsearch.sparse.quantization.ByteQuantizationUtil;
@@ -225,11 +226,13 @@ public class SparseQueryWeight extends Weight {
 
     private SparseVectorReader getCacheGatedForwardIndexReader(SparseVectorForwardIndex index, LeafReader leafReader, String fieldName)
         throws IOException {
-        BinaryDocValues docValues = leafReader.getBinaryDocValues(fieldName);
-        if (docValues instanceof SparseBinaryDocValuesPassThrough sparseBinaryDocValuesPassThrough) {
-            return new CacheGatedForwardIndexReader(index.getReader(), index.getWriter(), sparseBinaryDocValuesPassThrough);
+        // The search's leaf reader is wrapped by core (and possibly by security); the resolver reaches the codec's
+        // doc values only through wrappers known not to transform them, otherwise this reads nothing.
+        SparseBinaryDocValuesPassThrough docValues = SparseBinaryDocValuesResolver.resolve(leafReader, fieldName);
+        if (docValues == null) {
+            return SparseVectorReader.NOOP_READER;
         }
-        return SparseVectorReader.NOOP_READER;
+        return new CacheGatedForwardIndexReader(index.getReader(), index.getWriter(), docValues);
     }
 
     @Override

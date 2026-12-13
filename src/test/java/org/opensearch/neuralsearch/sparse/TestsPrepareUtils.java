@@ -40,6 +40,7 @@ import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.util.BytesRef;
@@ -55,6 +56,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.index.mapper.ContentPath;
 import org.opensearch.neuralsearch.sparse.algorithm.SparseEngine;
 import org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesPassThrough;
+import org.opensearch.neuralsearch.sparse.codec.SparseCodec;
 import org.opensearch.neuralsearch.sparse.common.SparseConstants;
 import org.opensearch.neuralsearch.sparse.mapper.SparseVectorField;
 
@@ -502,6 +504,38 @@ public class TestsPrepareUtils {
         writer.close();
         DirectoryReader baseReader = DirectoryReader.open(directory);
         return new TestDirectoryReaderWrapper(baseReader);
+    }
+
+    /**
+     * Writes one segment with the plugin's {@link SparseCodec} over the current Lucene codec, as an index with a sparse
+     * vector field does in production. The segment stays below the approximate threshold so that flushing does not
+     * cluster, while reading it back still goes through the plugin's doc values producer, which hands out
+     * {@link SparseBinaryDocValuesPassThrough}. Document {@code i} holds token 1 with weight {@code 0.2 * (i + 1)}.
+     */
+    public static void writeSparseCodecSegment(Directory directory, String fieldName, int docCount) throws IOException {
+        FieldType sparseFieldType = new FieldType();
+        sparseFieldType.setStored(false);
+        sparseFieldType.setTokenized(false);
+        sparseFieldType.setIndexOptions(IndexOptions.DOCS);
+        sparseFieldType.setDocValuesType(DocValuesType.BINARY);
+        sparseFieldType.putAttribute(SparseVectorField.SPARSE_FIELD, "true");
+        sparseFieldType.putAttribute(SparseConstants.APPROXIMATE_THRESHOLD_FIELD, String.valueOf(docCount + 1));
+        sparseFieldType.putAttribute(SparseConstants.ENGINE_FIELD, SparseEngine.LUCENE.getName());
+        sparseFieldType.freeze();
+
+        IndexWriterConfig config = new IndexWriterConfig().setCodec(new SparseCodec(TestUtil.getDefaultCodec()));
+        try (IndexWriter writer = new IndexWriter(directory, config)) {
+            for (int doc = 0; doc < docCount; doc++) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (DataOutputStream out = new DataOutputStream(bytes)) {
+                    out.writeInt(1);
+                    out.writeFloat(0.2f * (doc + 1));
+                }
+                Document document = new Document();
+                document.add(new Field(fieldName, new BytesRef(bytes.toByteArray()), sparseFieldType));
+                writer.addDocument(document);
+            }
+        }
     }
 
     /**

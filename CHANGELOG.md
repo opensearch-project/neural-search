@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Hybrid Query] Resolve the index default search pipeline as core does when a targeted index sets it to `_none`, for `fusion: "pipeline"` and top-level `weights` ([#2084](https://github.com/opensearch-project/neural-search/pull/2084))
 * [Hybrid Query] Fixed hybrid query without search pipeline, it runs run fusion mode with default techniques ([#2084](https://github.com/opensearch-project/neural-search/pull/2084))
 * [Hybrid Query] Fix inaccurate hits.total.value on hybrid queries with a small size, caused by top-k heap eviction feeding min-competitive-score pruning before track_total_hits' threshold was reached ([opensearch-project/OpenSearch#22823](https://github.com/opensearch-project/OpenSearch/issues/22823))
+* [Seismic] Fix LUCENE-engine seismic search returning no hits or zero scores on OpenSearch core builds that wrap doc values for query cancellation ([opensearch-project/OpenSearch#23852](https://github.com/opensearch-project/OpenSearch/pull/23852)) ([#TBD](https://github.com/opensearch-project/neural-search/pull/TBD))
 
 ### Infrastructure
 * Expect the security plugin to refuse a term suggester on a DLS-restricted hybrid request, as it now does since [opensearch-project/security#6840](https://github.com/opensearch-project/security/pull/6840) ([#2125](https://github.com/opensearch-project/neural-search/pull/2125))
