@@ -124,7 +124,16 @@ public class ClusteredPostingTermsWriter extends PushPostingsWriterBase {
             this.docValuesProducer = fmt.fieldsProducer(readState);
             BinaryDocValues binaryDocValues = this.docValuesProducer.getBinary(fieldInfo);
             if (binaryDocValues != null) {
-                luceneReader = new SparseBinaryDocValuesPassThrough(binaryDocValues, this.state.segmentInfo, fieldInfo);
+                // Captured rather than read through this, so a re-open keeps reading this field from this producer
+                // after the writer moves on to the next field.
+                DocValuesProducer producer = this.docValuesProducer;
+                FieldInfo field = fieldInfo;
+                luceneReader = new SparseBinaryDocValuesPassThrough(
+                    binaryDocValues,
+                    () -> producer.getBinary(field),
+                    this.state.segmentInfo,
+                    field
+                );
             }
         } catch (Exception e) {
             log.error("Failed to retrieve lucene reader");
