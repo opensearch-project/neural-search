@@ -21,7 +21,6 @@ import static org.opensearch.core.xcontent.ToXContent.EMPTY_PARAMS;
 import static org.opensearch.index.query.AbstractQueryBuilder.BOOST_FIELD;
 import static org.opensearch.index.query.AbstractQueryBuilder.DEFAULT_BOOST;
 import static org.opensearch.index.remote.RemoteStoreEnums.PathType.HASHED_PREFIX;
-import static org.opensearch.knn.index.query.KNNQueryBuilder.FILTER_FIELD;
 import static org.opensearch.neuralsearch.util.NeuralSearchClusterTestUtils.setUpClusterService;
 import static org.opensearch.neuralsearch.util.TestUtils.xContentBuilderToMap;
 import static org.opensearch.neuralsearch.query.NeuralQueryBuilder.K_FIELD;
@@ -36,7 +35,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.ArrayList;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -46,16 +44,12 @@ import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.join.ScoreMode;
-import org.mockito.Mock;
-import org.mockito.MockitoAnnotations;
 import org.opensearch.Version;
 import org.opensearch.cluster.metadata.IndexMetadata;
-import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.neuralsearch.util.NeuralSearchClusterUtil;
-import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.ParseField;
@@ -90,15 +84,6 @@ import org.opensearch.index.query.TemplateQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.WrapperQueryBuilder;
 import org.opensearch.index.remote.RemoteStoreEnums;
-import org.opensearch.knn.index.KNNSettings;
-import org.opensearch.knn.index.SpaceType;
-import org.opensearch.knn.index.VectorDataType;
-import org.opensearch.knn.index.engine.KNNEngine;
-import org.opensearch.knn.index.engine.KNNMethodContext;
-import org.opensearch.knn.index.engine.MethodComponentContext;
-import org.opensearch.knn.index.mapper.KNNMappingConfig;
-import org.opensearch.knn.index.mapper.KNNVectorFieldType;
-import org.opensearch.knn.index.query.KNNQueryBuilder;
 
 import com.carrotsearch.randomizedtesting.RandomizedTest;
 
@@ -118,27 +103,11 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
     static final float BOOST = 1.8f;
     static final Supplier<float[]> TEST_VECTOR_SUPPLIER = () -> new float[4];
     static final QueryBuilder TEST_FILTER = new MatchAllQueryBuilder();
-    @Mock
-    private ClusterService clusterService;
-    private AutoCloseable openMocks;
 
     @Override
     public void setUp() throws Exception {
         super.setUp();
-        openMocks = MockitoAnnotations.openMocks(this);
-        // This is required to make sure that before every test we are initializing the KNNSettings. Not doing this
-        // leads to failures of unit tests cases when a unit test is run separately. Try running this test:
-        // ./gradlew ':test' --tests "org.opensearch.knn.training.TrainingJobTests.testRun_success" and see it fails
-        // but if run along with other tests this test passes.
         TestUtils.initializeEventStatsManager();
-        initKNNSettings();
-        TestUtils.initializeEventStatsManager();
-    }
-
-    @Override
-    public void tearDown() throws Exception {
-        super.tearDown();
-        openMocks.close();
     }
 
     @SneakyThrows
@@ -151,26 +120,21 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertTrue(queryNoSubQueries instanceof MatchNoDocsQuery);
     }
 
+    private QueryShardContext shardContextWithIndexSettings() {
+        QueryShardContext context = mock(QueryShardContext.class);
+        when(context.index()).thenReturn(new Index("dummy", "dummy"));
+        when(context.getIndexSettings()).thenReturn(new IndexSettings(getIndexMetadata(), Settings.EMPTY));
+        return context;
+    }
+
     @SneakyThrows
     public void testDoToQuery_whenOneSubquery_thenBuildSuccessfully() {
         setUpClusterService(Version.V_3_0_0);
         HybridQueryBuilder queryBuilder = new HybridQueryBuilder();
         queryBuilder.paginationDepth(10);
-        Index dummyIndex = new Index("dummy", "dummy");
-        QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
-        KNNVectorFieldType mockKNNVectorField = mock(KNNVectorFieldType.class);
-        KNNMappingConfig mockKNNMappingConfig = mock(KNNMappingConfig.class);
-        KNNMethodContext knnMethodContext = new KNNMethodContext(KNNEngine.FAISS, SpaceType.L2, MethodComponentContext.EMPTY);
-        when(mockKNNVectorField.getKnnMappingConfig()).thenReturn(mockKNNMappingConfig);
-        when(mockKNNMappingConfig.getKnnMethodContext()).thenReturn(Optional.of(knnMethodContext));
-        when(mockQueryShardContext.index()).thenReturn(dummyIndex);
-        when(mockKNNVectorField.getKnnMappingConfig().getDimension()).thenReturn(4);
-        when(mockKNNVectorField.getVectorDataType()).thenReturn(VectorDataType.FLOAT);
-        when(mockQueryShardContext.fieldMapper(eq(VECTOR_FIELD_NAME))).thenReturn(mockKNNVectorField);
-        IndexMetadata indexMetadata = getIndexMetadata();
-        Settings settings = Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, Integer.toString(3)).build();
-        IndexSettings indexSettings = new IndexSettings(indexMetadata, settings);
-        when(mockQueryShardContext.getIndexSettings()).thenReturn(indexSettings);
+        QueryShardContext mockQueryShardContext = shardContextWithIndexSettings();
+        MappedFieldType vectorField = KnnQueryTestFixtures.floatVectorField(VECTOR_FIELD_NAME, TEST_VECTOR_SUPPLIER.get().length);
+        when(mockQueryShardContext.fieldMapper(VECTOR_FIELD_NAME)).thenReturn(vectorField);
 
         NeuralQueryBuilder neuralQueryBuilder = NeuralQueryBuilder.builder()
             .fieldName(VECTOR_FIELD_NAME)
@@ -196,21 +160,9 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         setUpClusterService(Version.V_3_0_0);
         HybridQueryBuilder queryBuilder = new HybridQueryBuilder();
         queryBuilder.paginationDepth(10);
-        Index dummyIndex = new Index("dummy", "dummy");
-        QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
-        KNNVectorFieldType mockKNNVectorField = mock(KNNVectorFieldType.class);
-        KNNMappingConfig mockKNNMappingConfig = mock(KNNMappingConfig.class);
-        KNNMethodContext knnMethodContext = new KNNMethodContext(KNNEngine.FAISS, SpaceType.L2, MethodComponentContext.EMPTY);
-        when(mockKNNVectorField.getKnnMappingConfig()).thenReturn(mockKNNMappingConfig);
-        when(mockKNNMappingConfig.getKnnMethodContext()).thenReturn(Optional.of(knnMethodContext));
-        when(mockQueryShardContext.index()).thenReturn(dummyIndex);
-        when(mockKNNVectorField.getKnnMappingConfig().getDimension()).thenReturn(4);
-        when(mockKNNVectorField.getVectorDataType()).thenReturn(VectorDataType.FLOAT);
-        when(mockQueryShardContext.fieldMapper(eq(VECTOR_FIELD_NAME))).thenReturn(mockKNNVectorField);
-        IndexMetadata indexMetadata = getIndexMetadata();
-        Settings settings = Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, Integer.toString(3)).build();
-        IndexSettings indexSettings = new IndexSettings(indexMetadata, settings);
-        when(mockQueryShardContext.getIndexSettings()).thenReturn(indexSettings);
+        QueryShardContext mockQueryShardContext = shardContextWithIndexSettings();
+        MappedFieldType vectorField = KnnQueryTestFixtures.floatVectorField(VECTOR_FIELD_NAME, TEST_VECTOR_SUPPLIER.get().length);
+        when(mockQueryShardContext.fieldMapper(VECTOR_FIELD_NAME)).thenReturn(vectorField);
 
         NeuralQueryBuilder neuralQueryBuilder = NeuralQueryBuilder.builder()
             .fieldName(VECTOR_FIELD_NAME)
@@ -246,80 +198,26 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertEquals(TERM_QUERY_TEXT, termQuery.getTerm().text());
     }
 
-    @SneakyThrows
-    public void testDoToQuery_whenPaginationDepthIsGreaterThan10000_thenBuildSuccessfully() {
+    public void testDoToQuery_whenPaginationDepthIsGreaterThan10000_thenFail() {
         setUpClusterService(Version.V_3_0_0);
-        HybridQueryBuilder queryBuilder = new HybridQueryBuilder();
-        queryBuilder.paginationDepth(10001);
-        Index dummyIndex = new Index("dummy", "dummy");
-        QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
-        KNNVectorFieldType mockKNNVectorField = mock(KNNVectorFieldType.class);
-        KNNMappingConfig mockKNNMappingConfig = mock(KNNMappingConfig.class);
-        KNNMethodContext knnMethodContext = new KNNMethodContext(KNNEngine.FAISS, SpaceType.L2, MethodComponentContext.EMPTY);
-        when(mockKNNVectorField.getKnnMappingConfig()).thenReturn(mockKNNMappingConfig);
-        when(mockKNNMappingConfig.getKnnMethodContext()).thenReturn(Optional.of(knnMethodContext));
-        when(mockQueryShardContext.index()).thenReturn(dummyIndex);
-        when(mockKNNVectorField.getKnnMappingConfig().getDimension()).thenReturn(4);
-        when(mockKNNVectorField.getVectorDataType()).thenReturn(VectorDataType.FLOAT);
-        when(mockQueryShardContext.fieldMapper(eq(VECTOR_FIELD_NAME))).thenReturn(mockKNNVectorField);
-        IndexMetadata indexMetadata = getIndexMetadata();
-        Settings settings = Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, Integer.toString(3)).build();
-        IndexSettings indexSettings = new IndexSettings(indexMetadata, settings);
-        when(mockQueryShardContext.getIndexSettings()).thenReturn(indexSettings);
+        HybridQueryBuilder builder = new HybridQueryBuilder().add(new MatchAllQueryBuilder());
+        builder.paginationDepth(10001);
+        QueryShardContext context = shardContextWithIndexSettings();
 
-        NeuralQueryBuilder neuralQueryBuilder = NeuralQueryBuilder.builder()
-            .fieldName(VECTOR_FIELD_NAME)
-            .queryText(QUERY_TEXT)
-            .modelId(MODEL_ID)
-            .k(K)
-            .vectorSupplier(TEST_VECTOR_SUPPLIER)
-            .build();
-
-        queryBuilder.add(neuralQueryBuilder);
-        IllegalArgumentException exception = expectThrows(
-            IllegalArgumentException.class,
-            () -> queryBuilder.doToQuery(mockQueryShardContext)
-        );
+        IllegalArgumentException exception = expectThrows(IllegalArgumentException.class, () -> builder.doToQuery(context));
         assertThat(
             exception.getMessage(),
             containsString("pagination_depth should be less than or equal to index.max_result_window setting")
         );
     }
 
-    @SneakyThrows
-    public void testDoToQuery_whenPaginationDepthIsLessThanZero_thenBuildSuccessfully() {
+    public void testDoToQuery_whenPaginationDepthIsLessThanZero_thenFail() {
         setUpClusterService(Version.V_3_0_0);
-        HybridQueryBuilder queryBuilder = new HybridQueryBuilder();
-        queryBuilder.paginationDepth(-1);
-        Index dummyIndex = new Index("dummy", "dummy");
-        QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
-        KNNVectorFieldType mockKNNVectorField = mock(KNNVectorFieldType.class);
-        KNNMappingConfig mockKNNMappingConfig = mock(KNNMappingConfig.class);
-        KNNMethodContext knnMethodContext = new KNNMethodContext(KNNEngine.FAISS, SpaceType.L2, MethodComponentContext.EMPTY);
-        when(mockKNNVectorField.getKnnMappingConfig()).thenReturn(mockKNNMappingConfig);
-        when(mockKNNMappingConfig.getKnnMethodContext()).thenReturn(Optional.of(knnMethodContext));
-        when(mockQueryShardContext.index()).thenReturn(dummyIndex);
-        when(mockKNNVectorField.getKnnMappingConfig().getDimension()).thenReturn(4);
-        when(mockKNNVectorField.getVectorDataType()).thenReturn(VectorDataType.FLOAT);
-        when(mockQueryShardContext.fieldMapper(eq(VECTOR_FIELD_NAME))).thenReturn(mockKNNVectorField);
-        IndexMetadata indexMetadata = getIndexMetadata();
-        Settings settings = Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, Integer.toString(3)).build();
-        IndexSettings indexSettings = new IndexSettings(indexMetadata, settings);
-        when(mockQueryShardContext.getIndexSettings()).thenReturn(indexSettings);
+        HybridQueryBuilder builder = new HybridQueryBuilder().add(new MatchAllQueryBuilder());
+        builder.paginationDepth(-1);
+        QueryShardContext context = shardContextWithIndexSettings();
 
-        NeuralQueryBuilder neuralQueryBuilder = NeuralQueryBuilder.builder()
-            .fieldName(VECTOR_FIELD_NAME)
-            .queryText(QUERY_TEXT)
-            .modelId(MODEL_ID)
-            .k(K)
-            .vectorSupplier(TEST_VECTOR_SUPPLIER)
-            .build();
-
-        queryBuilder.add(neuralQueryBuilder);
-        IllegalArgumentException exception = expectThrows(
-            IllegalArgumentException.class,
-            () -> queryBuilder.doToQuery(mockQueryShardContext)
-        );
+        IllegalArgumentException exception = expectThrows(IllegalArgumentException.class, () -> builder.doToQuery(context));
         assertThat(exception.getMessage(), containsString("pagination_depth should be greater than 0"));
     }
 
@@ -2278,7 +2176,7 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         initClusterUtilWithMaxResultWindow(10000);
         stubNeuralInference();
         HybridQueryBuilder builder = new HybridQueryBuilder();
-        builder.add(KNNQueryBuilder.builder().fieldName(VECTOR_FIELD_NAME).vector(new float[] { 1f, 2f, 3f }).maxDistance(1.5f).build());
+        builder.add(KnnQueryTestFixtures.maxDistance(VECTOR_FIELD_NAME, new float[] { 1f, 2f, 3f }, 1.5f));
         builder.add(NeuralQueryBuilder.builder().fieldName("embedding").queryText("hello").modelId("m1").minScore(0.5f).build());
         builder.add(QueryBuilders.termQuery(TEXT_FIELD_NAME, TERM_QUERY_TEXT));
         builder.fusion(
@@ -2341,13 +2239,9 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertNotNull("both radial legs filled the window, so the count round is issued", countRequest.get());
         List<QueryBuilder> disjunction = ((BoolQueryBuilder) countRequest.get().source().query()).should();
         assertSame("the count carries the radial knn leg the fan-out ran", legSearches.get(0).source().query(), disjunction.get(0));
-        assertEquals("sized at the window", Integer.valueOf(4), ((KNNQueryBuilder) disjunction.get(0)).getSize());
+        assertEquals("sized at the window", Integer.valueOf(4), KnnQueryTestFixtures.size(disjunction.get(0)));
         assertSame("and the radial neural leg, resolved", legSearches.get(1).source().query(), disjunction.get(1));
-        assertEquals(
-            "sized at the window too",
-            Integer.valueOf(4),
-            ((NeuralKNNQueryBuilder) disjunction.get(1)).getKnnQueryBuilder().getSize()
-        );
+        assertEquals("sized at the window too", Integer.valueOf(4), KnnQueryTestFixtures.size(disjunction.get(1)));
     }
 
     /**
@@ -4351,15 +4245,6 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
     public void testToXContent_whenIncomingJsonIsCorrect_thenSuccessful() {
         setUpClusterService();
         HybridQueryBuilder queryBuilder = new HybridQueryBuilder();
-        Index dummyIndex = new Index("dummy", "dummy");
-        QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
-        KNNVectorFieldType mockKNNVectorField = mock(KNNVectorFieldType.class);
-        KNNMappingConfig mockKNNMappingConfig = mock(KNNMappingConfig.class);
-        when(mockKNNVectorField.getKnnMappingConfig()).thenReturn(mockKNNMappingConfig);
-        when(mockQueryShardContext.index()).thenReturn(dummyIndex);
-        when(mockKNNVectorField.getKnnMappingConfig().getDimension()).thenReturn(4);
-        when(mockQueryShardContext.fieldMapper(eq(VECTOR_FIELD_NAME))).thenReturn(mockKNNVectorField);
-
         NeuralQueryBuilder neuralQueryBuilder = NeuralQueryBuilder.builder()
             .fieldName(VECTOR_FIELD_NAME)
             .queryText(QUERY_TEXT)
@@ -4373,9 +4258,6 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
 
         TermQueryBuilder termSubQuery = QueryBuilders.termQuery(TEXT_FIELD_NAME, TERM_QUERY_TEXT);
         queryBuilder.add(termSubQuery);
-
-        TextFieldMapper.TextFieldType fieldType = (TextFieldMapper.TextFieldType) createMapperService().fieldType(TEXT_FIELD_NAME);
-        when(mockQueryShardContext.fieldMapper(eq(TEXT_FIELD_NAME))).thenReturn(fieldType);
 
         XContentBuilder builder = XContentFactory.jsonBuilder();
         builder = queryBuilder.toXContent(builder, ToXContent.EMPTY_PARAMS);
@@ -4400,10 +4282,7 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertEquals(QUERY_TEXT, vectorFieldInnerMap.get(QUERY_TEXT_FIELD.getPreferredName()));
         assertEquals(K, vectorFieldInnerMap.get(K_FIELD.getPreferredName()));
         XContentBuilder xContentBuilder = XContentFactory.jsonBuilder();
-        assertEquals(
-            xContentBuilderToMap(TEST_FILTER.toXContent(xContentBuilder, EMPTY_PARAMS)),
-            vectorFieldInnerMap.get(FILTER_FIELD.getPreferredName())
-        );
+        assertEquals(xContentBuilderToMap(TEST_FILTER.toXContent(xContentBuilder, EMPTY_PARAMS)), vectorFieldInnerMap.get("filter"));
         // verify term query
         Map<String, Object> termFieldInnerMap = getInnerMap(listWithQueries.get(1), TermQueryBuilder.NAME, TEXT_FIELD_NAME);
         assertEquals(TERM_QUERY_TEXT, termFieldInnerMap.get("value"));
@@ -4596,14 +4475,6 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         queryBuilder.add(termSubQuery);
 
         QueryShardContext mockQueryShardContext = mock(QueryShardContext.class);
-        KNNVectorFieldType mockKNNVectorField = mock(KNNVectorFieldType.class);
-        KNNMappingConfig mockKNNMappingConfig = mock(KNNMappingConfig.class);
-        when(mockKNNVectorField.getKnnMappingConfig()).thenReturn(mockKNNMappingConfig);
-        Index dummyIndex = new Index("dummy", "dummy");
-        when(mockQueryShardContext.index()).thenReturn(dummyIndex);
-        when(mockKNNVectorField.getKnnMappingConfig().getDimension()).thenReturn(4);
-        when(mockQueryShardContext.fieldMapper(eq(VECTOR_FIELD_NAME))).thenReturn(mockKNNVectorField);
-
         TextFieldMapper.TextFieldType fieldType = (TextFieldMapper.TextFieldType) createMapperService().fieldType(TEXT_FIELD_NAME);
         when(mockQueryShardContext.fieldMapper(eq(TEXT_FIELD_NAME))).thenReturn(fieldType);
 
@@ -5127,25 +4998,6 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         )) {
             assertEquals("a missing series beats an inflated one: " + name, 0L, statValue(name));
         }
-    }
-
-    private void initKNNSettings() {
-        Set<Setting<?>> defaultClusterSettings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        defaultClusterSettings.addAll(
-            KNNSettings.state()
-                .getSettings()
-                .stream()
-                .filter(s -> s.getProperties().contains(Setting.Property.NodeScope))
-                .collect(Collectors.toList())
-        );
-        // The fused fast-path fetch gate reads its budget off this same ClusterService, so its settings have to be
-        // registered here as well -- otherwise any test that ARMS the fast path dies with "setting has not been
-        // registered" rather than exercising the gate.
-        defaultClusterSettings.add(org.opensearch.neuralsearch.settings.NeuralSearchSettings.HYBRID_FUSION_ENABLED);
-        defaultClusterSettings.add(org.opensearch.neuralsearch.settings.NeuralSearchSettings.MAX_FUSION_LEG_SEARCHES);
-        defaultClusterSettings.add(org.opensearch.neuralsearch.settings.NeuralSearchSettings.HYBRID_FUSION_FAST_PATH_FETCH_BUDGET);
-        when(clusterService.getClusterSettings()).thenReturn(new ClusterSettings(Settings.EMPTY, defaultClusterSettings));
-        KNNSettings.state().setClusterService(clusterService);
     }
 
     private static IndexMetadata getIndexMetadata() {
