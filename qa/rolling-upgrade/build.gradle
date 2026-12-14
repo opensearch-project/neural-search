@@ -14,7 +14,11 @@ String baseName = "neuralSearchBwcCluster-rolling"
 testClusters {
     "${baseName}" {
         testDistribution = "ARCHIVE"
-        jvmArgs("-Xms1g", "-Xmx4g")
+        // Three nodes share one CI runner, so cap each node where the main integ test cluster is capped. At -Xmx4g the
+        // three heaps alone can reach 12g on a 16g runner, alongside the Gradle daemon and the test JVM, and a node is
+        // killed outright mid-run: it dies with no OutOfMemoryError, no hs_err file and no shutdown log, and the
+        // remaining nodes see "Connection refused" and never reach wait_for_nodes=>=3.
+        jvmArgs("-Xms1g", "-Xmx2g")
         numberOfNodes = 3
         if(ext.bwcBundleTest){
             versions = [ext.neural_search_bwc_version, ext.currentBundleVersion]

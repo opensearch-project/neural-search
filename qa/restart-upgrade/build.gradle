@@ -15,7 +15,8 @@ testClusters {
     "${baseName}" {
         testDistribution = "ARCHIVE"
         numberOfNodes = 3
-        jvmArgs("-Xms1g", "-Xmx4g")
+        // Capped with the rolling-upgrade cluster above, for the same reason: three nodes share one CI runner.
+        jvmArgs("-Xms1g", "-Xmx2g")
         if(ext.bwcBundleTest){
             versions = [ext.neural_search_bwc_version, ext.currentBundleVersion]
             def path=ext.opensearch_tmp_dir
