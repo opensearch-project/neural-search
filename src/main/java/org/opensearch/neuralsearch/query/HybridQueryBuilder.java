@@ -9,7 +9,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Locale;
@@ -83,6 +82,7 @@ import org.opensearch.neuralsearch.processor.RRFProcessor;
 import org.opensearch.neuralsearch.processor.normalization.ScoreNormalizationFactory;
 import org.opensearch.neuralsearch.processor.normalization.L2ScoreNormalizationTechnique;
 import org.opensearch.neuralsearch.processor.normalization.ZScoreNormalizationTechnique;
+import org.opensearch.neuralsearch.query.visitor.QueryBuilderTreeWalker;
 import org.opensearch.neuralsearch.search.FusedLegTimeoutMerger;
 import org.opensearch.neuralsearch.search.FusedHitsMerger;
 import org.opensearch.neuralsearch.search.FusedRankedPageTrimmer;
@@ -1739,8 +1739,8 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * later rewrite round — at which point this request's {@code source()} still holds the {@code template}, because core
      * installs the rewritten source only after the whole rewrite loop has finished. Neither overrides
      * {@link QueryBuilder#visit}, which is the general form of the cause. Container depth is not one of the causes:
-     * {@link IdentityFinder} descends the tree itself, so a builder that hands its inner query to {@code accept} without
-     * recursing into it — {@code boosting}, {@code script_score} — hides nothing below itself. That set is exactly the set
+     * {@link QueryBuilderTreeWalker} descends the tree itself, so a builder that hands its inner query to {@code accept}
+     * without recursing into it — {@code boosting}, {@code script_score} — hides nothing below itself. That set is exactly the set
      * this refusal has to cover, because {@link #countFusedLegSearches} is the same traversal: what is invisible here is
      * counted as zero legs there, which is the condition being guarded against. Refusing is therefore consistent rather
      * than conservative — the shapes given up are the ones whose fan-out cannot be bounded, and each has the same body
@@ -1830,18 +1830,20 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
         );
     }
 
-    /**
-     * Whether this builder is the given query or one of its descendants, by identity — the tree is walked with
-     * {@link QueryBuilder#visit}, and the visitor hands itself back as the child visitor and descends into every builder it
-     * is handed, so every depth is searched whether or not the builder above it recurses.
-     */
+    /** Whether this builder is the given query or one of its descendants, by identity. */
     private boolean isReachableFrom(final QueryBuilder query) {
         if (Objects.isNull(query)) {
             return false;
         }
-        IdentityFinder finder = new IdentityFinder(this);
-        query.visit(finder);
-        return finder.found;
+        boolean[] found = new boolean[1];
+        QueryBuilderTreeWalker.walk(query, (queryBuilder, depth) -> {
+            if (queryBuilder == this) {
+                found[0] = true;
+                return QueryBuilderTreeWalker.Decision.STOP;
+            }
+            return QueryBuilderTreeWalker.Decision.DESCEND;
+        }, HybridQueryBuilder::neuralKnnFilter);
+        return found[0];
     }
 
     /**
@@ -1861,56 +1863,6 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     }
 
     /**
-     * Looks for one exact query builder instance in a query tree.
-     *
-     * <p>The descent is this visitor's own: {@code accept} calls {@link QueryBuilder#visit} on whatever it is handed,
-     * keyed by identity so a builder is entered once however many ways the walk arrives at it. Core's implementations do
-     * not agree on descending. Five recurse — {@code bool}, {@code dis_max}, {@code constant_score}, {@code nested} and
-     * {@code function_score} call {@code child.visit(subVisitor)} — while {@code boosting}, {@code script_score} and the
-     * {@code span_*} builders hand their inner query to {@code accept} and stop there, and the builders that do not
-     * override {@code visit} expose nothing at all; of those, a {@code neural_knn}'s filter is read through
-     * {@link #neuralKnnFilter}. Trusting them truncates the walk one level below the second group, which
-     * {@link #validateFusedLegSearchBudget} reads as an absence of legs rather than as an unknown: a chain of fused
-     * hybrids each written one level under a {@code boosting} counted {@code 2 x width} leg sub-searches at every depth,
-     * was admitted on that number, and then served {@code width} per level — because each leg sub-search re-roots
-     * this same walk at its own leg, where the next level is the root and trivially reachable. The ceiling held per
-     * nesting level instead of per request, which is the evasion it exists to prevent.
-     *
-     * <p>The walk is not cut short once the target is found, deliberately: {@link QueryBuilderVisitor} has no
-     * early-termination signal, and every implementation that descends at all does so unconditionally, so even handing
-     * back {@link QueryBuilderVisitor#NO_OP_VISITOR} would keep descending — only the comparison would stop, and that
-     * already short-circuits. Stopping the traversal itself would mean throwing out of {@code accept} for control flow, for
-     * a walk that is linear in a request body the user had to spell out and runs once per fused hybrid at rewrite round 1.
-     */
-    private static final class IdentityFinder implements QueryBuilderVisitor {
-        private final QueryBuilder target;
-        private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
-        private boolean found;
-
-        private IdentityFinder(final QueryBuilder target) {
-            this.target = target;
-        }
-
-        @Override
-        public void accept(final QueryBuilder queryBuilder) {
-            if (entered.add(queryBuilder) == false) {
-                return;
-            }
-            found = found || queryBuilder == target;
-            queryBuilder.visit(this);
-            QueryBuilder neuralKnnFilter = neuralKnnFilter(queryBuilder);
-            if (Objects.nonNull(neuralKnnFilter)) {
-                accept(neuralKnnFilter);
-            }
-        }
-
-        @Override
-        public QueryBuilderVisitor getChildVisitor(final Occur occur) {
-            return this;
-        }
-    }
-
-    /**
      * Reject a request that would fan out more leg sub-searches than the cluster allows.
      *
      * <p>The counted quantity is <b>declared leg sub-searches</b> — the sum of {@code queries} sizes over every fused
@@ -1927,8 +1879,8 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      *
      * <p>Counted from the request's own query, not from this builder, so every fused hybrid in a request agrees on one
      * number: sibling hybrids in a {@code bool} each pay for the others, which is the point — the request is what fans
-     * out. Nesting is walked through {@link QueryBuilder#visit}, descended by {@link LegSearchCounter} itself so that a
-     * builder which exposes a child without recursing into it cannot truncate the count one level below itself. That one
+     * out. Nesting is walked through {@link QueryBuilderTreeWalker}, so a builder which exposes a child without recursing
+     * into it cannot truncate the count one level below itself. That one
      * number can be read off the request's query alone is what {@link #requireFusedQueryIsPartOfRequestQuery} makes true:
      * it refuses a fused hybrid this same walk cannot see — in another rewritten position of the body, or inside a query
      * that carries its inner query without exposing it. A {@code wrapper} or {@code template} in a leg is rewritten into
@@ -1982,45 +1934,14 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      * included. Package-private so the count can be asserted per query shape without a cluster.
      */
     static int countFusedLegSearches(final QueryBuilder query) {
-        if (Objects.isNull(query)) {
-            return 0;
-        }
-        LegSearchCounter counter = new LegSearchCounter();
-        query.visit(counter);
-        return counter.legSearches;
-    }
-
-    /**
-     * Counts the legs of every fused hybrid it is shown. One instance walks the whole tree — it hands itself back as the
-     * child visitor and descends into each builder it is handed, so a nested fused hybrid is counted at every depth,
-     * including under a builder that exposes a child without recursing into it, and in a {@code neural_knn}'s filter
-     * ({@link #neuralKnnFilter}). Keyed by identity, so a builder is counted once however many ways the walk reaches it;
-     * a body parsed from a request has a distinct builder per clause, which is what makes that the same thing as
-     * counting what the user wrote.
-     */
-    private static final class LegSearchCounter implements QueryBuilderVisitor {
-        private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
-        private int legSearches;
-
-        @Override
-        public void accept(final QueryBuilder queryBuilder) {
-            if (entered.add(queryBuilder) == false) {
-                return;
+        int[] legSearches = new int[1];
+        QueryBuilderTreeWalker.walk(query, (queryBuilder, depth) -> {
+            if (queryBuilder instanceof HybridQueryBuilder hybridQueryBuilder && Objects.nonNull(hybridQueryBuilder.fusion())) {
+                legSearches[0] += hybridQueryBuilder.queries().size();
             }
-            if (queryBuilder instanceof HybridQueryBuilder && Objects.nonNull(((HybridQueryBuilder) queryBuilder).fusion())) {
-                legSearches += ((HybridQueryBuilder) queryBuilder).queries().size();
-            }
-            queryBuilder.visit(this);
-            QueryBuilder neuralKnnFilter = neuralKnnFilter(queryBuilder);
-            if (Objects.nonNull(neuralKnnFilter)) {
-                accept(neuralKnnFilter);
-            }
-        }
-
-        @Override
-        public QueryBuilderVisitor getChildVisitor(final Occur occur) {
-            return this;
-        }
+            return QueryBuilderTreeWalker.Decision.DESCEND;
+        }, HybridQueryBuilder::neuralKnnFilter);
+        return legSearches[0];
     }
 
     /**
@@ -2040,7 +1961,10 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     ) {
         NestedHybridModeFinder finder = new NestedHybridModeFinder(fused == false, rewriteContext);
         for (QueryBuilder query : subQueries) {
-            finder.accept(query);
+            finder.findIn(query);
+            if (finder.found) {
+                break;
+            }
         }
         if (finder.found) {
             String fusionField = FUSION_FIELD.getPreferredName();
@@ -2051,14 +1975,12 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
     }
 
     /**
-     * Finds a hybrid query of the given mode at any depth, descending the way {@link LegSearchCounter} does: it hands
-     * itself back as the child visitor and descends into each builder it is handed, keyed by identity. It also reads the
-     * query a {@code wrapper} or {@code template} query holds, without rewriting it, and a {@code neural_knn}'s filter
-     * ({@link #neuralKnnFilter}). Any other query that a builder's own {@code visit} does not hand out, such as the filter
-     * of a {@code function_score} function, is not inspected.
+     * Finds a hybrid query of the given mode at any depth. It also reads the query a {@code wrapper} or {@code template}
+     * holds, without rewriting it, and a {@code neural_knn}'s filter ({@link #neuralKnnFilter}). Any other query that a
+     * builder's own {@code visit} does not hand out, such as the filter of a {@code function_score} function, is not
+     * inspected.
      */
-    private static final class NestedHybridModeFinder implements QueryBuilderVisitor {
-        private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final class NestedHybridModeFinder {
         private final boolean findFused;
         private final QueryRewriteContext rewriteContext;
         private boolean found;
@@ -2068,44 +1990,34 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
             this.rewriteContext = rewriteContext;
         }
 
-        @Override
-        public void accept(final QueryBuilder queryBuilder) {
-            if (found || entered.add(queryBuilder) == false) {
-                return;
-            }
+        private void findIn(final QueryBuilder queryBuilder) {
+            QueryBuilderTreeWalker.walk(queryBuilder, this::visit, this::hiddenChild);
+        }
+
+        private QueryBuilderTreeWalker.Decision visit(final QueryBuilder queryBuilder, final int depth) {
             if (queryBuilder instanceof HybridQueryBuilder hybridQueryBuilder
                 && Objects.nonNull(hybridQueryBuilder.fusion()) == findFused) {
                 found = true;
-                return;
+                return QueryBuilderTreeWalker.Decision.STOP;
             }
-            if (queryBuilder instanceof WrapperQueryBuilder || queryBuilder instanceof TemplateQueryBuilder) {
-                acceptHeldQuery(queryBuilder);
-                return;
-            }
-            queryBuilder.visit(this);
+            return QueryBuilderTreeWalker.Decision.DESCEND;
+        }
+
+        /** Resolve a child omitted by its holder's or {@code neural_knn}'s own {@code visit} implementation. */
+        private QueryBuilder hiddenChild(final QueryBuilder queryBuilder) {
             QueryBuilder neuralKnnFilter = neuralKnnFilter(queryBuilder);
             if (Objects.nonNull(neuralKnnFilter)) {
-                accept(neuralKnnFilter);
+                return neuralKnnFilter;
             }
-        }
-
-        @Override
-        public QueryBuilderVisitor getChildVisitor(final Occur occur) {
-            return this;
-        }
-
-        /**
-         * Accepts the query a wrapper or template holds. One that cannot be read is skipped: the wrapper's or template's own
-         * rewrite reports it.
-         */
-        private void acceptHeldQuery(final QueryBuilder holder) {
-            QueryBuilder heldQuery;
-            try {
-                heldQuery = readHeldQuery(holder, rewriteContext);
-            } catch (IOException | RuntimeException e) {
-                return;
+            if (queryBuilder instanceof WrapperQueryBuilder || queryBuilder instanceof TemplateQueryBuilder) {
+                try {
+                    return readHeldQuery(queryBuilder, rewriteContext);
+                } catch (IOException | RuntimeException e) {
+                    // The holder's own rewrite reports malformed content.
+                    return null;
+                }
             }
-            accept(heldQuery);
+            return null;
         }
     }
 

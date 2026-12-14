@@ -7,14 +7,10 @@ package org.opensearch.neuralsearch.search;
 import org.opensearch.core.action.ActionListener;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
-import java.util.Set;
 
-import org.apache.lucene.search.BooleanClause;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
 import org.opensearch.action.search.SearchRequest;
@@ -24,11 +20,11 @@ import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.index.query.QueryBuilder;
-import org.opensearch.index.query.QueryBuilderVisitor;
 import org.opensearch.neuralsearch.query.DefaultFusion;
 import org.opensearch.neuralsearch.query.FusedWindowGuardRescorerBuilder;
 import org.opensearch.neuralsearch.query.HybridQueryBuilder;
 import org.opensearch.neuralsearch.query.ObservedSourceSizes;
+import org.opensearch.neuralsearch.query.visitor.QueryBuilderTreeWalker;
 import org.opensearch.neuralsearch.search.explain.FusedExplanationMerger;
 import org.opensearch.neuralsearch.search.explain.FusedFirstPassMarker;
 import org.opensearch.neuralsearch.search.profile.FusedLegProfileMerger;
@@ -220,9 +216,7 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
             return listener;
         }
         FusedHybridFinder finder = new FusedHybridFinder();
-        // accept, not visit: the finder has to be the only thing driving the descent, or a builder that recurses in its own
-        // visit would carry the walk past the fused hybrid the finder just stopped at.
-        finder.accept(source.query());
+        QueryBuilderTreeWalker.walk(source.query(), finder::visit, HybridQueryBuilder::neuralKnnFilter);
         if (finder.found.isEmpty()) {
             return listener;
         }
@@ -470,44 +464,24 @@ public class HybridQuerySearchRequestFilter implements ActionFilter {
     }
 
     /**
-     * Collects the fused {@code hybrid} queries this request fans out itself, in walk order. Descends for itself and keys
-     * by identity, because core's {@code visit} implementations disagree about recursing — see
-     * {@code HybridQueryBuilder.LegSearchCounter}, which uses the same shape for the fan-out ceiling — and reads a
-     * {@code neural_knn}'s filter, which its {@code visit} does not expose ({@link HybridQueryBuilder#neuralKnnFilter}).
+     * Collects the fused {@code hybrid} queries this request fans out itself, in walk order. The shared tree walker handles
+     * query builders that disagree about whether {@code visit} recursively visits their children, and reads a
+     * {@code neural_knn}'s filter through {@link HybridQueryBuilder#neuralKnnFilter}.
      *
-     * <p>The walk stops at a fused hybrid rather than descending into it. A fused hybrid below another one is a leg of
-     * that one, and a leg sub-search is a search action of its own: it re-enters this filter, gets its own merger, and
-     * labels its legs itself, so the outer request must not number it too. That is what makes {@code hybrid_N} mean "the
-     * Nth fused hybrid this request fans out" — a contiguous numbering over siblings, with nesting expressed by the label
-     * path a leg's entries carry rather than by the index. Classic hybrids are walked through, since they fan nothing out;
-     * one that holds a fused hybrid is refused later, in its own rewrite, and this walk runs before that. Stopping is only
-     * sound while this visitor owns the whole descent, so it has to be entered by handing the query to {@link #accept} —
-     * {@code query.visit(finder)} would let the query's own {@code visit} carry on into its children after {@code accept}
-     * declined to.
+     * <p>The walk skips the children of a fused hybrid. A fused hybrid below another one is a leg of it, and that leg's
+     * sub-search re-enters this filter and labels its own hybrids. The outer request therefore numbers the outer hybrid and
+     * its siblings, but not hybrids inside the outer hybrid's legs. Classic hybrids are walked through because they fan
+     * nothing out themselves.
      */
-    private static final class FusedHybridFinder implements QueryBuilderVisitor {
-        private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final class FusedHybridFinder {
         private final List<HybridQueryBuilder> found = new ArrayList<>();
 
-        @Override
-        public void accept(final QueryBuilder queryBuilder) {
-            if (entered.add(queryBuilder) == false) {
-                return;
+        private QueryBuilderTreeWalker.Decision visit(final QueryBuilder queryBuilder, final int depth) {
+            if (queryBuilder instanceof HybridQueryBuilder hybridQueryBuilder && Objects.nonNull(hybridQueryBuilder.fusion())) {
+                found.add(hybridQueryBuilder);
+                return QueryBuilderTreeWalker.Decision.SKIP_CHILDREN;
             }
-            if (queryBuilder instanceof HybridQueryBuilder && Objects.nonNull(((HybridQueryBuilder) queryBuilder).fusion())) {
-                found.add((HybridQueryBuilder) queryBuilder);
-                return;
-            }
-            queryBuilder.visit(this);
-            QueryBuilder neuralKnnFilter = HybridQueryBuilder.neuralKnnFilter(queryBuilder);
-            if (Objects.nonNull(neuralKnnFilter)) {
-                accept(neuralKnnFilter);
-            }
-        }
-
-        @Override
-        public QueryBuilderVisitor getChildVisitor(final BooleanClause.Occur occur) {
-            return this;
+            return QueryBuilderTreeWalker.Decision.DESCEND;
         }
     }
 
