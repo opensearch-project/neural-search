@@ -2530,6 +2530,76 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         }));
     }
 
+    // The dis_max, constant_score, boost and depth-limit shapes above, through searchWith while the cluster is mixed: setup()
+    // puts every node on the version under development, so the tests above run the visitor-based check, and these the
+    // earlier one (LegacyWrappedHybridQueryCheck)
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridNestedInDisjunctionQueryAndClusterIsMixed_thenFail() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertWrappedHybridQueryFails(
+            hybridQuery -> new DisjunctionMaxQuery(List.of(hybridQuery, new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT2))), 0.0f)
+        );
+    }
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridNestedInDisMaxInsideBoolAndClusterIsMixed_thenFail() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertWrappedHybridQueryFails(
+            hybridQuery -> new BooleanQuery.Builder().add(new DisjunctionMaxQuery(List.of(hybridQuery), 0.0f), BooleanClause.Occur.MUST)
+                .build()
+        );
+    }
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridNestedInConstantScoreAndClusterIsMixed_thenFail() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertWrappedHybridQueryFails(ConstantScoreQuery::new);
+    }
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridNestedInFunctionScoreWrappingConstantScoreAndClusterIsMixed_thenFail() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertWrappedHybridQueryFails(
+            hybridQuery -> new FunctionScoreQuery(new ConstantScoreQuery(hybridQuery), (Float) null, Float.MAX_VALUE)
+        );
+    }
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridNestedInBoostQueryAndClusterIsMixed_thenFail() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        assertWrappedHybridQueryFails(hybridQuery -> new BoostQuery(hybridQuery, 2.0f));
+    }
+
+    @SneakyThrows
+    public void testSearchWith_whenHybridIsAtTheDepthLimitBelowBoolShouldClausesAndClusterIsMixed_thenFail() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        int depthLimit = MapperService.INDEX_MAPPING_DEPTH_LIMIT_SETTING.getDefault(Settings.EMPTY).intValue();
+        assertWrappedHybridQueryFails(hybridQuery -> {
+            Query query = hybridQuery;
+            for (int i = 0; i < depthLimit; i++) {
+                query = new BooleanQuery.Builder().add(query, BooleanClause.Occur.SHOULD)
+                    .add(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), BooleanClause.Occur.SHOULD)
+                    .build();
+            }
+            return query;
+        });
+    }
+
+    /** Like testBoolQuery_whenTooManyNestedLevels_thenSuccess: past the depth limit the check stops looking and the query runs. */
+    @SneakyThrows
+    public void testSearchWith_whenTooManyNestedLevelsAndClusterIsMixed_thenRuns() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        int depthLimit = MapperService.INDEX_MAPPING_DEPTH_LIMIT_SETTING.getDefault(Settings.EMPTY).intValue();
+        searchWithWrappedHybridQuery(
+            hybridQuery -> createNestedBoolQuery(
+                new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)),
+                new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT2)),
+                depthLimit + 1
+            )
+        );
+    }
+
     // A hybrid wrapped inside a sub-query of a top-level hybrid (review #5)
 
     public void testContainsHybridWrappedInSubQuery_whenFunctionScoreHoldsHybrid_thenFound() {

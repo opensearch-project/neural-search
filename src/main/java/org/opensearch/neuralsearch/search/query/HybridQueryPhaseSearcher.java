@@ -165,6 +165,10 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
      * {@code ConstantScoreQuery}, {@code BoostQuery} and {@code ScriptScoreQuery} among them. The depth limit is read only
      * when the walk reaches a wrapper below the query itself, so a leaf query or a bool of leaves does not pay for it.
      *
+     * <p>The walk ignores the clause's occur, so a hybrid that only filters is found too. Once every node runs 3.11, a hybrid
+     * used only as a filter under a {@code boosting} query's positive clause, or inside a sub-query of a top-level hybrid,
+     * is refused where it was served before, the same way the 3.6 to 3.10 check refuses {@code bool.filter: hybrid}.
+     *
      * <p>Below a {@code script_score} query everything a visitor reaches is looked into, without a depth limit, as the 3.6 to
      * 3.10 check does, so nothing it refuses there is served now. Elsewhere, not found here:
      * <ul>
@@ -174,10 +178,11 @@ public class HybridQueryPhaseSearcher extends QueryPhaseSearcherWrapper {
      *   <li>A hybrid in a {@code neural_sparse} query's filter: {@link SparseVectorQuery} is not descended into. A filter only
      *       selects documents, and a {@code knn} or {@code neural_knn} query does not hand its filter to a visitor either.
      *       The 3.6 to 3.10 check does not look into either of these outside a {@code script_score}.</li>
-     *   <li>A hybrid in the {@code negative} clause of a {@code boosting} query. Lucene's
+     *   <li>A hybrid in the {@code negative} clause of a {@code boosting} query, served on purpose. {@code boosting} only
+     *       checks whether that clause matches a document and never reads its score, so the request scores the same as with
+     *       a {@code bool} of {@code should} clauses there. Lucene's
      *       {@link org.apache.lucene.queries.function.FunctionScoreQuery}, which {@code boosting} builds, visits only the
-     *       positive query: the negative one is held in a {@code DoubleValuesSource}. {@code HybridQuerySearchRequestFilter}
-     *       refuses that shape on the request as submitted, so one written by a search request processor is not refused.</li>
+     *       positive query anyway: the negative one is held in a {@code DoubleValuesSource}.</li>
      *   <li>A hybrid below a query that a visitor sees as a leaf, such as the {@code LateParsingQuery} of {@code has_child}
      *       and {@code has_parent}.</li>
      * </ul>

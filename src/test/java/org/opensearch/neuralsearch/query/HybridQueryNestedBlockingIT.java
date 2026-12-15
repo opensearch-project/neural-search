@@ -26,7 +26,6 @@ import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.DisMaxQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
-import org.opensearch.index.query.WrapperQueryBuilder;
 import org.opensearch.neuralsearch.BaseNeuralSearchIT;
 
 import com.google.common.primitives.Floats;
@@ -36,13 +35,13 @@ import lombok.SneakyThrows;
  * Integration tests verifying that a classic hybrid query wrapped in another query is refused with a clear error message,
  * and that the wrapped shapes core and the search pipeline produce themselves keep working.
  *
- * <p>Two layers refuse a wrapped hybrid, and each test asserts which one answered. A hybrid in the negative clause of a
- * boosting query is refused on the coordinating node, by {@code HybridQuerySearchRequestFilter}, before any shard runs:
- * the shard cannot see that clause. Every other wrapper (function_score, constant_score, bool, dis_max, the positive clause
- * of boosting, and any combination of them) is refused on the shard, by {@code HybridQueryPhaseSearcher}, which reports it
- * as a failed search phase. No search pipeline is needed for either refusal. Every node of the test cluster runs the same
- * version, so the shard check's version gate is open; the mixed-cluster side is covered by the rolling-upgrade
- * {@code HybridSearchWrappedHybridRefusalIT}.
+ * <p>A wrapped hybrid (function_score, constant_score, bool, dis_max, the positive clause of boosting, and any combination
+ * of them) is refused on the shard, by {@code HybridQueryPhaseSearcher}, which reports it as a failed search phase, unless
+ * the request runs with the default fusion, whose rewrite refuses it on the coordinating node. No search pipeline is needed
+ * for the shard refusal. A hybrid in the negative clause of a boosting query is served: that clause only decides which
+ * documents are demoted, so the request scores like the same one with a bool of should clauses there. Every node of the
+ * test cluster runs the same version, so the shard check's version gate is open; the mixed-cluster side is covered by the
+ * rolling-upgrade {@code HybridSearchWrappedHybridRefusalIT}.
  */
 public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
 
@@ -110,11 +109,6 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         assertBlockedOnShard(searchRequestFor(query, TEST_INDEX, null));
     }
 
-    /** Refused on the coordinating node, by HybridQuerySearchRequestFilter, before any shard runs. */
-    private void assertNestedHybridBlockedOnCoordinator(QueryBuilder query) {
-        assertBlockedOnCoordinator(searchRequestFor(query, TEST_INDEX, null));
-    }
-
     @SneakyThrows
     private void assertBlockedOnShard(Request request) {
         initializeIndexIfNotExist();
@@ -122,14 +116,6 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         assertEquals("search_phase_execution_exception", error.get("type"));
         org.hamcrest.MatcherAssert.assertThat(rootCauseReason(error), containsString(EXPECTED_ERROR));
         assertEquals("illegal_argument_exception", rootCauseType(error));
-    }
-
-    @SneakyThrows
-    private void assertBlockedOnCoordinator(Request request) {
-        initializeIndexIfNotExist();
-        Map<String, Object> error = expectError(request);
-        assertEquals("illegal_argument_exception", error.get("type"));
-        org.hamcrest.MatcherAssert.assertThat((String) error.get("reason"), containsString(EXPECTED_ERROR));
     }
 
     @SuppressWarnings("unchecked")
@@ -208,9 +194,28 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         );
     }
 
+    /**
+     * Served, with a normalization pipeline too: boosting only checks whether its negative clause matches, so a hybrid
+     * there demotes the same documents by the same factor as a bool of should clauses holding its sub-queries.
+     */
     @SneakyThrows
-    public void testNestedHybrid_whenBoostingNegative_thenFailOnCoordinator() {
-        assertNestedHybridBlockedOnCoordinator(boosting(matchText(), createSimpleHybridQuery()));
+    public void testHybrid_whenBoostingNegative_thenScoresLikeBoolShould() {
+        initializeIndexIfNotExist();
+        createSearchPipelineWithResultsPostProcessor(SEARCH_PIPELINE);
+        BoolQueryBuilder boolShould = QueryBuilders.boolQuery()
+            .should(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT))
+            .should(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT_2));
+
+        Map<String, Object> hybridResponse = searchSuccessfully(
+            searchRequestFor(boosting(QueryBuilders.matchAllQuery(), createSimpleHybridQuery()), TEST_INDEX, SEARCH_PIPELINE)
+        );
+        Map<String, Object> boolShouldResponse = searchSuccessfully(
+            searchRequestFor(boosting(QueryBuilders.matchAllQuery(), boolShould), TEST_INDEX, null)
+        );
+
+        // doc 1 matches the negative clause and is demoted by negative_boost; doc 2 keeps its match_all score
+        assertEquals(List.of("2", "1"), getDocIds(hybridResponse));
+        assertEquals(getDocIdsAndScores(boolShouldResponse), getDocIdsAndScores(hybridResponse));
     }
 
     @SneakyThrows
@@ -287,28 +292,14 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         assertNestedHybridBlockedOnShard(QueryBuilders.boolQuery().must(functionScoreQuery));
     }
 
-    // Shapes #517 lists: boosting > bool > hybrid, on both sides of the boosting query
-
-    @SneakyThrows
-    public void testNestedHybrid_whenInsideBoolInsideBoostingNegative_thenFailOnCoordinator() {
-        assertNestedHybridBlockedOnCoordinator(boosting(matchText(), QueryBuilders.boolQuery().should(createSimpleHybridQuery())));
-    }
+    // A shape #517 lists: boosting > bool > hybrid, in the positive clause. In the negative clause it is served, see
+    // testHybrid_whenBoostingNegative_thenScoresLikeBoolShould
 
     @SneakyThrows
     public void testNestedHybrid_whenInsideBoolInsideBoostingPositive_thenFailOnShard() {
         assertNestedHybridBlockedOnShard(
             boosting(QueryBuilders.boolQuery().should(createSimpleHybridQuery()).should(matchText()), matchText())
         );
-    }
-
-    // A boosting negative hybrid the shard cannot see, wherever it sits
-
-    @SneakyThrows
-    public void testNestedHybrid_whenTopLevelHybridHoldsBoostingNegativeHybrid_thenFailOnCoordinator() {
-        HybridQueryBuilder topLevelHybrid = new HybridQueryBuilder();
-        topLevelHybrid.add(boosting(matchText(), createSimpleHybridQuery()));
-        topLevelHybrid.add(QueryBuilders.matchQuery(TEST_TEXT_FIELD, QUERY_TEXT_2));
-        assertNestedHybridBlockedOnCoordinator(topLevelHybrid);
     }
 
     // A classic hybrid wrapped one level down, inside the request's own top-level hybrid (review #5). With a normalization
@@ -370,37 +361,7 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         org.hamcrest.MatcherAssert.assertThat((String) error.get("reason"), containsString(EXPECTED_DEFAULT_FUSION_NESTING_ERROR));
     }
 
-    @SneakyThrows
-    public void testNestedHybrid_whenWrapperQueryInBoostingNegativeHoldsHybrid_thenFailOnCoordinator() {
-        assertNestedHybridBlockedOnCoordinator(
-            boosting(QueryBuilders.matchAllQuery(), new WrapperQueryBuilder(createSimpleHybridQuery().toString()))
-        );
-    }
-
-    @SneakyThrows
-    public void testNestedHybrid_whenValidatingBoostingNegativeHybrid_thenInvalid() {
-        initializeIndexIfNotExist();
-        Request request = new Request("POST", "/" + TEST_INDEX + "/_validate/query");
-        request.addParameter("explain", "true");
-        request.setJsonEntity("{\"query\":" + boosting(matchText(), createSimpleHybridQuery()) + "}");
-        Response response = client().performRequest(request);
-        Map<String, Object> body = XContentHelper.convertToMap(
-            XContentType.JSON.xContent(),
-            EntityUtils.toString(response.getEntity()),
-            false
-        );
-        assertEquals(Boolean.FALSE, body.get("valid"));
-        org.hamcrest.MatcherAssert.assertThat(body.toString(), containsString(EXPECTED_ERROR));
-    }
-
-    @SneakyThrows
-    public void testNestedHybrid_whenExplainingBoostingNegativeHybrid_thenFailOnCoordinator() {
-        Request request = new Request("POST", "/" + TEST_INDEX + "/_explain/1");
-        request.setJsonEntity("{\"query\":" + boosting(matchText(), createSimpleHybridQuery()) + "}");
-        assertBlockedOnCoordinator(request);
-    }
-
-    /** filter_query wraps the request's query after the coordinator check has run; the shard still refuses the shape. */
+    /** filter_query wraps the request's query in a bool; the shard still refuses the wrapped hybrid inside it. */
     @SneakyThrows
     public void testNestedHybrid_whenFilterQueryProcessorWrapsWrappedHybrid_thenFailOnShard() {
         initializeIndexIfNotExist();
@@ -415,7 +376,11 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
 
     // Wrapped shapes that core or the search pipeline produce, and that must keep working
 
-    /** filter_query wraps a top-level hybrid in bool{must: hybrid, filter: ...}. */
+    /**
+     * filter_query wraps a top-level hybrid in bool{must: hybrid, filter: ...}. The hybrid is then not the top level query,
+     * so this shape runs without normalization: with the pipeline's normalization processor it scores exactly like
+     * bool{must: bool.should, filter: ...} of the same sub-queries without one. The test asserts only which documents match.
+     */
     @SneakyThrows
     public void testHybrid_whenFilterQueryProcessorWrapsTopLevelHybrid_thenSucceeds() {
         initializeIndexIfNotExist();
@@ -467,6 +432,12 @@ public class HybridQueryNestedBlockingIT extends BaseNeuralSearchIT {
         } finally {
             deleteIndexAlias(TEST_INDEX, alias);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<Map.Entry<String, Double>> getDocIdsAndScores(Map<String, Object> response) {
+        List<Map<String, Object>> hits = (List<Map<String, Object>>) ((Map<String, Object>) response.get("hits")).get("hits");
+        return hits.stream().map(hit -> Map.entry((String) hit.get("_id"), ((Number) hit.get("_score")).doubleValue())).toList();
     }
 
     @SuppressWarnings("unchecked")

@@ -266,23 +266,7 @@ public class HybridQueryDlsIT extends BaseNeuralSearchIT {
         }
     }
 
-    /**
-     * A hybrid the user wrote in a boosting query's negative clause is refused by the coordinating node before any shard runs,
-     * and it is refused the same way for a user with DLS.
-     */
-    public void testDlsRefusesBoostingNegativeHybridOnTheCoordinator() throws Exception {
-        for (boolean asDlsUser : new boolean[] { false, true }) {
-            Map<String, Object> error = expectRefusal(boostingNegativeHybridRequest(), asDlsUser);
-            assertEquals("as the DLS user: " + asDlsUser, "illegal_argument_exception", error.get("type"));
-            assertThat(
-                "as the DLS user: " + asDlsUser,
-                (String) error.get("reason"),
-                containsString(HYBRID_QUERY_MUST_BE_TOP_LEVEL_MESSAGE)
-            );
-        }
-    }
-
-    /** The 400 a refused request answers with, sent without a search pipeline: neither refusal depends on one. */
+    /** The 400 a refused request answers with, sent without a search pipeline: the refusal does not depend on one. */
     private Map<String, Object> expectRefusal(String requestBody, boolean asDlsUser) throws IOException {
         ResponseException refused = expectThrows(ResponseException.class, () -> performRequest(requestBody, asDlsUser, false));
         assertEquals(
@@ -728,28 +712,6 @@ public class HybridQueryDlsIT extends BaseNeuralSearchIT {
                     }
                   },
                   "negative": { "term": { "visibility": "private" } },
-                  "negative_boost": 0.5
-                }
-              }
-            }
-            """;
-    }
-
-    private String boostingNegativeHybridRequest() {
-        return """
-            {
-              "size": 10,
-              "query": {
-                "boosting": {
-                  "positive": { "term": { "visibility": "public" } },
-                  "negative": {
-                    "hybrid": {
-                      "queries": [
-                        { "term": { "signal": "alpha" } },
-                        { "term": { "signal": "beta" } }
-                      ]
-                    }
-                  },
                   "negative_boost": 0.5
                 }
               }

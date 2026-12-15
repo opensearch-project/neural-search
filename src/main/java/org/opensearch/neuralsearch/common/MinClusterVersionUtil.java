@@ -59,9 +59,7 @@ public final class MinClusterVersionUtil {
     // looked only at the sub-queries themselves.
     // Until every node runs this release, an upgraded shard keeps the earlier check (LegacyWrappedHybridQueryCheck), the one
     // 3.6 to 3.10 ship: one search spans shards on nodes of both releases, and a shard that refused what another still serves
-    // would answer with a 200 carrying failed shards and part of the hits. Applied by the node serving the shard; the
-    // coordinating node's refusal of a hybrid in a boosting query's negative clause is not gated, since it decides the whole
-    // request on one node. Held to by
+    // would answer with a 200 carrying failed shards and part of the hits. Applied by the node serving the shard. Held to by
     // HybridQueryPhaseSearcherTests#testWrappedHybridRefusalMinimumVersion_isNotBehindTheVersionUnderDevelopment, and across a
     // real mixed cluster by the rolling-upgrade HybridSearchWrappedHybridRefusalIT.
     public static final Version MINIMAL_SUPPORTED_VERSION_WRAPPED_HYBRID_REFUSAL_ON_SHARD = Version.V_3_11_0;

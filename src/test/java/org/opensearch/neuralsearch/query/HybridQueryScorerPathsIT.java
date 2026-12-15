@@ -131,6 +131,9 @@ public class HybridQueryScorerPathsIT extends BaseNeuralSearchIT {
     public void testHybridQuery_whenInsideNestedQueryInsideBoolAndSubQueryIsTwoPhase_thenAllMatchingParentsReturned() {
         initializeNestedIndexIfNotExist();
 
+        // the hybrid query is not the top level query here, so normalization does not apply: with a normalization
+        // pipeline, bool > nested > hybrid scores exactly like bool > nested > bool.should of the same sub-queries
+        // without one. The assertions are on the scorer's iteration, which decides the matching parents
         String query = String.format(
             Locale.ROOT,
             "{ \"query\": { \"bool\": { \"must\": [ { \"nested\": { \"path\": \"%s\", \"query\": %s } },"
