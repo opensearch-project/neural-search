@@ -19,22 +19,22 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
-import org.apache.lucene.util.BytesRef;
 import org.opensearch.neuralsearch.sparse.AbstractSparseTestBase;
 import org.opensearch.neuralsearch.sparse.accessor.SparseVectorReader;
 import org.opensearch.neuralsearch.sparse.cache.CacheGatedForwardIndexReader;
 import org.opensearch.neuralsearch.sparse.data.SparseVector;
 import org.opensearch.neuralsearch.sparse.quantization.ByteQuantizationUtil;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.encode;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.hasVector;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.vectorOf;
 
 /**
  * Reads through {@link SparseBinaryDocValuesPassThrough} against a real Lucene90 doc values segment whose sparse field
@@ -122,20 +122,6 @@ public class SparseBinaryDocValuesPassThroughRandomAccessTests extends AbstractS
         }
     }
 
-    // A doc has a vector only when its id is even; parents of a nested field look the same to doc values.
-    private static boolean hasVector(int docId) {
-        return docId % 2 == 0;
-    }
-
-    // 1 + docId % 3 tokens starting at the doc id, so a vector read for the wrong document can never compare equal.
-    private static Map<Integer, Float> vectorOf(int docId) {
-        Map<Integer, Float> vector = new LinkedHashMap<>();
-        for (int i = 0; i <= docId % 3; i++) {
-            vector.put(docId + i, i + 1.0f);
-        }
-        return vector;
-    }
-
     private static Directory buildIndex(int maxDoc) throws IOException {
         Directory directory = new ByteBuffersDirectory();
         IndexWriterConfig config = new IndexWriterConfig().setCodec(TestUtil.alwaysDocValuesFormat(new Lucene90DocValuesFormat()))
@@ -152,18 +138,6 @@ public class SparseBinaryDocValuesPassThroughRandomAccessTests extends AbstractS
             }
         }
         return directory;
-    }
-
-    // Same layout BinaryVectorUtils#readToMap decodes: (int token, float weight) pairs.
-    private static BytesRef encode(Map<Integer, Float> vector) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (DataOutputStream out = new DataOutputStream(bytes)) {
-            for (Map.Entry<Integer, Float> entry : vector.entrySet()) {
-                out.writeInt(entry.getKey());
-                out.writeFloat(entry.getValue());
-            }
-        }
-        return new BytesRef(bytes.toByteArray());
     }
 
     private static LeafReader singleLeaf(DirectoryReader reader) {

@@ -6,31 +6,26 @@ package org.opensearch.neuralsearch.sparse.query;
 
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
-import org.apache.lucene.index.FilterBinaryDocValues;
-import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
-import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BitSet;
-import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.opensearch.common.lucene.Lucene;
 import org.opensearch.neuralsearch.sparse.AbstractSparseTestBase;
 import org.opensearch.neuralsearch.sparse.TestsPrepareUtils;
+import org.opensearch.neuralsearch.sparse.TestsPrepareUtils.MaskingLeafReader;
 import org.opensearch.neuralsearch.sparse.accessor.SparseVectorReader;
 import org.opensearch.neuralsearch.sparse.cache.CacheableSparseVectorWriter;
 import org.opensearch.neuralsearch.sparse.cache.ForwardIndexCache;
 import org.opensearch.neuralsearch.sparse.cache.ForwardIndexCacheItem;
 import org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesPassThrough;
 import org.opensearch.search.internal.ContextIndexSearcher;
-import org.opensearch.search.internal.SearchContext;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -44,12 +39,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
- * Seismic scoring through the reader OpenSearch core hands to a search: {@link ContextIndexSearcher} wraps every
- * leaf in {@code ExitableDirectoryReader.ExitableLeafReader}, which (since OpenSearch core #23852) wraps binary doc
- * values in its own query-cancellation iterator whenever cancellation is enabled, as it is for every default search.
- * The segment is written with the plugin's sparse codec, so the innermost doc values are the real
- * {@link SparseBinaryDocValuesPassThrough}. A leaf whose doc values another layer replaces, as the security plugin's
- * field masking does, must not be scored from the vectors underneath that layer.
+ * Seismic scoring through the leaf a search sees: {@link ContextIndexSearcher} wraps binary doc values for query
+ * cancellation, and a leaf whose doc values another layer replaces, as field masking does, must not be scored from the vectors
+ * underneath that layer.
  */
 public class SparseQueryWeightQueryCancellationTests extends AbstractSparseTestBase {
 
@@ -61,17 +53,8 @@ public class SparseQueryWeightQueryCancellationTests extends AbstractSparseTestB
         try (Directory directory = new ByteBuffersDirectory()) {
             TestsPrepareUtils.writeSparseCodecSegment(directory, FIELD_NAME, DOC_COUNT);
             try (DirectoryReader reader = DirectoryReader.open(directory)) {
-                ContextIndexSearcher searcher = new ContextIndexSearcher(
-                    reader,
-                    IndexSearcher.getDefaultSimilarity(),
-                    IndexSearcher.getDefaultQueryCache(),
-                    IndexSearcher.getDefaultQueryCachingPolicy(),
-                    true,
-                    null,
-                    mock(SearchContext.class)
-                );
-                // What QueryPhase registers for every search while search.low_level_cancellation is true (the default).
-                searcher.addQueryCancellation(() -> {});
+                // As QueryPhase runs every search while search.low_level_cancellation is true (the default)
+                ContextIndexSearcher searcher = TestsPrepareUtils.prepareContextIndexSearcher(reader, true, true);
 
                 assertEquals(1, reader.leaves().size());
                 LeafReaderContext unwrappedLeaf = reader.leaves().get(0);
@@ -133,19 +116,12 @@ public class SparseQueryWeightQueryCancellationTests extends AbstractSparseTestB
     private void assertMaskedLeafReadsNoVectors(boolean wrapForQueryCancellation) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
             TestsPrepareUtils.writeSparseCodecSegment(directory, FIELD_NAME, DOC_COUNT);
-            try (DirectoryReader reader = new MaskingDirectoryReader(DirectoryReader.open(directory))) {
-                ContextIndexSearcher searcher = new ContextIndexSearcher(
+            try (DirectoryReader reader = TestsPrepareUtils.wrapLeaves(DirectoryReader.open(directory), MaskingLeafReader::new)) {
+                ContextIndexSearcher searcher = TestsPrepareUtils.prepareContextIndexSearcher(
                     reader,
-                    IndexSearcher.getDefaultSimilarity(),
-                    IndexSearcher.getDefaultQueryCache(),
-                    IndexSearcher.getDefaultQueryCachingPolicy(),
                     wrapForQueryCancellation,
-                    null,
-                    mock(SearchContext.class)
+                    wrapForQueryCancellation
                 );
-                if (wrapForQueryCancellation) {
-                    searcher.addQueryCancellation(() -> {});
-                }
 
                 assertEquals(1, reader.leaves().size());
                 LeafReaderContext searchLeaf = searcher.getIndexReader().leaves().get(0);
@@ -208,60 +184,5 @@ public class SparseQueryWeightQueryCancellationTests extends AbstractSparseTestB
         ForwardIndexCache cache = mock(ForwardIndexCache.class);
         when(cache.getOrCreate(any(), anyInt())).thenReturn(cacheItem);
         return cache;
-    }
-
-    /**
-     * Replaces the bytes of every binary doc values field, as the security plugin's field masking does. It is not
-     * core's reader, so the weight must not read the forward index past it.
-     */
-    private static class MaskingLeafReader extends FilterLeafReader {
-        MaskingLeafReader(LeafReader in) {
-            super(in);
-        }
-
-        @Override
-        public BinaryDocValues getBinaryDocValues(String field) throws IOException {
-            BinaryDocValues docValues = super.getBinaryDocValues(field);
-            if (docValues == null) {
-                return null;
-            }
-            return new FilterBinaryDocValues(docValues) {
-                @Override
-                public BytesRef binaryValue() {
-                    return new BytesRef("masked");
-                }
-            };
-        }
-
-        @Override
-        public CacheHelper getCoreCacheHelper() {
-            return null;
-        }
-
-        @Override
-        public CacheHelper getReaderCacheHelper() {
-            return null;
-        }
-    }
-
-    private static class MaskingDirectoryReader extends FilterDirectoryReader {
-        MaskingDirectoryReader(DirectoryReader in) throws IOException {
-            super(in, new SubReaderWrapper() {
-                @Override
-                public LeafReader wrap(LeafReader reader) {
-                    return new MaskingLeafReader(reader);
-                }
-            });
-        }
-
-        @Override
-        protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) throws IOException {
-            return new MaskingDirectoryReader(in);
-        }
-
-        @Override
-        public CacheHelper getReaderCacheHelper() {
-            return null;
-        }
     }
 }

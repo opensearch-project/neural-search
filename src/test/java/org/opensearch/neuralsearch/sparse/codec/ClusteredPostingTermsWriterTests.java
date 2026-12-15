@@ -40,13 +40,9 @@ import org.opensearch.neuralsearch.sparse.data.SparseVector;
 import org.opensearch.neuralsearch.sparse.quantization.ByteQuantizationUtil;
 import org.opensearch.neuralsearch.sparse.quantization.ByteQuantizer;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
@@ -66,6 +62,9 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.encode;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.hasVector;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.vectorOf;
 
 public class ClusteredPostingTermsWriterTests extends AbstractSparseTestBase {
 
@@ -230,12 +229,16 @@ public class ClusteredPostingTermsWriterTests extends AbstractSparseTestBase {
 
     @SneakyThrows
     public void test_finishTerm_whenForwardIndexCacheIsColdAndDocIdsGoBackward_thenReadsEachDocFromAFreshIterator() {
-        // On a forward-index cache miss, flush-time clustering reads each vector through the writer's pass-through. The
-        // second term's posting lies below every doc the first term read, so its first read goes backward whatever
-        // centers RandomClusteringAlgorithm picks.
+        // On a forward-index cache miss, flush-time clustering reads each vector through the pass-through that
+        // SparseDocValuesProducer hands out. The second term's posting lies below every doc the first term read, so its
+        // first read goes backward whatever centers RandomClusteringAlgorithm picks.
         when(mockSegmentInfo.maxDoc()).thenReturn(FORWARD_ONLY_MAX_DOC);
         when(mockFieldInfo.getIndexOptions()).thenReturn(IndexOptions.DOCS_AND_FREQS);
         when(mockFieldInfo.attributes()).thenReturn(prepareAttributes(true, 10, 0.5f, FORWARD_ONLY_MAX_DOC, 0.4f));
+        // What SparseDocValuesFormat#fieldsProducer returns, over a delegate whose doc values only move forward
+        when(mockDocValuesFormat.fieldsProducer(any(SegmentReadState.class))).thenAnswer(
+            invocation -> new SparseDocValuesProducer(invocation.getArgument(0), mockDocValuesProducer)
+        );
         List<ForwardOnlyBinaryDocValues> opened = new ArrayList<>();
         when(mockDocValuesProducer.getBinary(mockFieldInfo)).thenAnswer(invocation -> {
             ForwardOnlyBinaryDocValues values = new ForwardOnlyBinaryDocValues();
@@ -354,34 +357,9 @@ public class ClusteredPostingTermsWriterTests extends AbstractSparseTestBase {
         verify(clusteredPostingTermsWriter, times(1)).close();
     }
 
-    // A doc has a vector only when its id is even; parents of a nested field look the same to doc values.
-    private static boolean hasVector(int docId) {
-        return docId % 2 == 0;
-    }
-
-    // Two tokens derived from the doc id, so a vector read for the wrong document can never compare equal.
-    private static Map<Integer, Float> vectorOf(int docId) {
-        Map<Integer, Float> vector = new LinkedHashMap<>();
-        vector.put(docId, 1.0f);
-        vector.put(docId + 1, 2.0f);
-        return vector;
-    }
-
-    // Same layout BinaryVectorUtils#readToMap decodes: (int token, float weight) pairs.
-    private static BytesRef encode(Map<Integer, Float> vector) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        try (DataOutputStream out = new DataOutputStream(bytes)) {
-            for (Map.Entry<Integer, Float> entry : vector.entrySet()) {
-                out.writeInt(entry.getKey());
-                out.writeFloat(entry.getValue());
-            }
-        }
-        return new BytesRef(bytes.toByteArray());
-    }
-
     private static Set<Integer> docsWithVectorIn(int fromDocId, int toDocId) {
         return IntStream.range(fromDocId, toDocId)
-            .filter(ClusteredPostingTermsWriterTests::hasVector)
+            .filter(TestsPrepareUtils::hasVector)
             .boxed()
             .collect(Collectors.toCollection(TreeSet::new));
     }

@@ -9,27 +9,21 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterBinaryDocValues;
-import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.LeafReader;
-import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.util.BytesRef;
-import org.opensearch.common.util.io.IOUtils;
 import org.junit.After;
 import org.junit.Before;
+import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.neuralsearch.sparse.AbstractSparseTestBase;
 import org.opensearch.neuralsearch.sparse.TestsPrepareUtils;
+import org.opensearch.neuralsearch.sparse.TestsPrepareUtils.MaskingLeafReader;
 import org.opensearch.neuralsearch.sparse.data.SparseVector;
-import org.opensearch.search.internal.ContextIndexSearcher;
-import org.opensearch.search.internal.SearchContext;
 import org.opensearch.test.MockLogAppender;
 
 import java.io.IOException;
-import java.util.function.UnaryOperator;
 
-import static org.mockito.Mockito.mock;
 import static org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesResolver.QUERY_CANCELLATION_DOC_VALUES_CLASS_NAME;
 import static org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesResolver.QUERY_CANCELLATION_LEAF_READER_CLASS_NAME;
 
@@ -85,7 +79,7 @@ public class SparseBinaryDocValuesResolverTests extends AbstractSparseTestBase {
     }
 
     public void testResolve_whenCoreLayerWrapsTransparentLayer_thenReturnsCodecPassThrough() throws IOException {
-        LeafReader searchLeaf = searchLeaf(new WrappingDirectoryReader(reader, TransparentLeafReader::new), true);
+        LeafReader searchLeaf = searchLeaf(TestsPrepareUtils.wrapLeaves(reader, TransparentLeafReader::new), true);
 
         assertVectorsMatchCodec(SparseBinaryDocValuesResolver.resolve(searchLeaf, FIELD_NAME));
     }
@@ -99,13 +93,13 @@ public class SparseBinaryDocValuesResolverTests extends AbstractSparseTestBase {
     }
 
     public void testResolve_whenCoreLayerWrapsHidingLayer_thenReturnsNull() throws IOException {
-        LeafReader searchLeaf = searchLeaf(new WrappingDirectoryReader(reader, HidingLeafReader::new), true);
+        LeafReader searchLeaf = searchLeaf(TestsPrepareUtils.wrapLeaves(reader, HidingLeafReader::new), true);
 
         assertNull(SparseBinaryDocValuesResolver.resolve(searchLeaf, FIELD_NAME));
     }
 
     public void testResolve_whenCoreLayerWrapsMaskingLayer_thenReturnsNull() throws IOException {
-        LeafReader searchLeaf = searchLeaf(new WrappingDirectoryReader(reader, MaskingLeafReader::new), true);
+        LeafReader searchLeaf = searchLeaf(TestsPrepareUtils.wrapLeaves(reader, MaskingLeafReader::new), true);
         assertEquals(QUERY_CANCELLATION_LEAF_READER_CLASS_NAME, searchLeaf.getClass().getName());
 
         assertNull(SparseBinaryDocValuesResolver.resolve(searchLeaf, FIELD_NAME));
@@ -114,7 +108,7 @@ public class SparseBinaryDocValuesResolverTests extends AbstractSparseTestBase {
     public void testResolve_whenCoreLayerReturnsOtherDocValues_thenReturnsNullAndWarnsAtCoreLayer() throws Exception {
         // With no cancellation runnable registered, core's reader returns the masking layer's doc values as they are.
         // They are not core's own wrapper, so the walk must stop at core's reader instead of stepping past it.
-        LeafReader searchLeaf = searchLeaf(new WrappingDirectoryReader(reader, MaskingLeafReader::new), false);
+        LeafReader searchLeaf = searchLeaf(TestsPrepareUtils.wrapLeaves(reader, MaskingLeafReader::new), false);
         assertEquals(QUERY_CANCELLATION_LEAF_READER_CLASS_NAME, searchLeaf.getClass().getName());
         BinaryDocValues outerDocValues = searchLeaf.getBinaryDocValues(FIELD_NAME);
         assertTrue(outerDocValues instanceof FilterBinaryDocValues);
@@ -162,23 +156,15 @@ public class SparseBinaryDocValuesResolverTests extends AbstractSparseTestBase {
     }
 
     /**
-     * The leaf a search sees: {@link ContextIndexSearcher} wraps every leaf for query cancellation, which is enabled
+     * The leaf a search sees: {@code ContextIndexSearcher} wraps every leaf for query cancellation, which is enabled
      * once a cancellation check is registered, as QueryPhase does for every search by default.
      */
     private static LeafReader searchLeaf(DirectoryReader directoryReader, boolean cancellationEnabled) throws IOException {
-        ContextIndexSearcher searcher = new ContextIndexSearcher(
-            directoryReader,
-            IndexSearcher.getDefaultSimilarity(),
-            IndexSearcher.getDefaultQueryCache(),
-            IndexSearcher.getDefaultQueryCachingPolicy(),
-            true,
-            null,
-            mock(SearchContext.class)
-        );
-        if (cancellationEnabled) {
-            searcher.addQueryCancellation(() -> {});
-        }
-        return searcher.getIndexReader().leaves().get(0).reader();
+        return TestsPrepareUtils.prepareContextIndexSearcher(directoryReader, true, cancellationEnabled)
+            .getIndexReader()
+            .leaves()
+            .get(0)
+            .reader();
     }
 
     private void assertVectorsMatchCodec(SparseBinaryDocValuesPassThrough resolved) throws IOException {
@@ -227,53 +213,6 @@ public class SparseBinaryDocValuesResolverTests extends AbstractSparseTestBase {
         @Override
         public BinaryDocValues getBinaryDocValues(String field) throws IOException {
             return FIELD_NAME.equals(field) ? null : super.getBinaryDocValues(field);
-        }
-    }
-
-    /**
-     * Replaces the field's bytes, as the security plugin's field masking does.
-     */
-    private static class MaskingLeafReader extends TestFilterLeafReader {
-        MaskingLeafReader(LeafReader in) {
-            super(in);
-        }
-
-        @Override
-        public BinaryDocValues getBinaryDocValues(String field) throws IOException {
-            BinaryDocValues docValues = super.getBinaryDocValues(field);
-            if (docValues == null) {
-                return null;
-            }
-            return new FilterBinaryDocValues(docValues) {
-                @Override
-                public BytesRef binaryValue() {
-                    return new BytesRef("masked");
-                }
-            };
-        }
-    }
-
-    private static class WrappingDirectoryReader extends FilterDirectoryReader {
-        private final UnaryOperator<LeafReader> leafWrapper;
-
-        WrappingDirectoryReader(DirectoryReader in, UnaryOperator<LeafReader> leafWrapper) throws IOException {
-            super(in, new SubReaderWrapper() {
-                @Override
-                public LeafReader wrap(LeafReader leafReader) {
-                    return leafWrapper.apply(leafReader);
-                }
-            });
-            this.leafWrapper = leafWrapper;
-        }
-
-        @Override
-        protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) throws IOException {
-            return new WrappingDirectoryReader(in, leafWrapper);
-        }
-
-        @Override
-        public CacheHelper getReaderCacheHelper() {
-            return in.getReaderCacheHelper();
         }
     }
 }

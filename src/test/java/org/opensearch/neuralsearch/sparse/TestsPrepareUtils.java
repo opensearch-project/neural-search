@@ -18,6 +18,7 @@ import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
+import org.apache.lucene.index.FilterBinaryDocValues;
 import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexOptions;
@@ -38,11 +39,12 @@ import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
+import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.InfoStream;
 import org.apache.lucene.util.StringHelper;
@@ -59,6 +61,8 @@ import org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesPassThrough
 import org.opensearch.neuralsearch.sparse.codec.SparseCodec;
 import org.opensearch.neuralsearch.sparse.common.SparseConstants;
 import org.opensearch.neuralsearch.sparse.mapper.SparseVectorField;
+import org.opensearch.search.internal.ContextIndexSearcher;
+import org.opensearch.search.internal.SearchContext;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -66,9 +70,11 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
+import java.util.function.UnaryOperator;
 
 import static org.apache.lucene.tests.util.LuceneTestCase.random;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -526,15 +532,132 @@ public class TestsPrepareUtils {
         IndexWriterConfig config = new IndexWriterConfig().setCodec(new SparseCodec(TestUtil.getDefaultCodec()));
         try (IndexWriter writer = new IndexWriter(directory, config)) {
             for (int doc = 0; doc < docCount; doc++) {
-                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                try (DataOutputStream out = new DataOutputStream(bytes)) {
-                    out.writeInt(1);
-                    out.writeFloat(0.2f * (doc + 1));
-                }
                 Document document = new Document();
-                document.add(new Field(fieldName, new BytesRef(bytes.toByteArray()), sparseFieldType));
+                document.add(new Field(fieldName, encode(Map.of(1, 0.2f * (doc + 1))), sparseFieldType));
                 writer.addDocument(document);
             }
+        }
+    }
+
+    /**
+     * Whether a doc has a vector in the random-access fixtures: only even doc ids do, as if odd ones were nested parents.
+     */
+    public static boolean hasVector(int docId) {
+        return docId % 2 == 0;
+    }
+
+    /**
+     * 1 + docId % 3 tokens starting at the doc id, so values differ in length and a vector read for the wrong document can
+     * never compare equal.
+     */
+    public static Map<Integer, Float> vectorOf(int docId) {
+        Map<Integer, Float> vector = new LinkedHashMap<>();
+        for (int i = 0; i <= docId % 3; i++) {
+            vector.put(docId + i, i + 1.0f);
+        }
+        return vector;
+    }
+
+    /**
+     * Encodes a sparse vector as the (int token, float weight) pairs BinaryVectorUtils#readToMap decodes.
+     */
+    public static BytesRef encode(Map<Integer, Float> vector) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            for (Map.Entry<Integer, Float> entry : vector.entrySet()) {
+                out.writeInt(entry.getKey());
+                out.writeFloat(entry.getValue());
+            }
+        }
+        return new BytesRef(bytes.toByteArray());
+    }
+
+    /**
+     * Wraps {@code reader} in the searcher a search runs against. {@code wrapForQueryCancellation} wraps every leaf in core's
+     * query-cancellation reader; {@code registerCancellation} registers a cancellation runnable, as QueryPhase does by
+     * default, without which that reader returns doc values unwrapped.
+     */
+    public static ContextIndexSearcher prepareContextIndexSearcher(
+        DirectoryReader reader,
+        boolean wrapForQueryCancellation,
+        boolean registerCancellation
+    ) throws IOException {
+        ContextIndexSearcher searcher = new ContextIndexSearcher(
+            reader,
+            IndexSearcher.getDefaultSimilarity(),
+            IndexSearcher.getDefaultQueryCache(),
+            IndexSearcher.getDefaultQueryCachingPolicy(),
+            wrapForQueryCancellation,
+            null,
+            mock(SearchContext.class)
+        );
+        if (registerCancellation) {
+            searcher.addQueryCancellation(() -> {});
+        }
+        return searcher;
+    }
+
+    /**
+     * Wraps every leaf of {@code reader} with {@code leafWrapper}.
+     */
+    public static DirectoryReader wrapLeaves(DirectoryReader reader, UnaryOperator<LeafReader> leafWrapper) throws IOException {
+        return new LeafWrappingDirectoryReader(reader, leafWrapper);
+    }
+
+    /**
+     * Replaces the bytes of every binary doc values field, as the security plugin's field masking does.
+     */
+    public static class MaskingLeafReader extends FilterLeafReader {
+        public MaskingLeafReader(LeafReader in) {
+            super(in);
+        }
+
+        @Override
+        public BinaryDocValues getBinaryDocValues(String field) throws IOException {
+            BinaryDocValues docValues = super.getBinaryDocValues(field);
+            if (docValues == null) {
+                return null;
+            }
+            return new FilterBinaryDocValues(docValues) {
+                @Override
+                public BytesRef binaryValue() {
+                    return new BytesRef("masked");
+                }
+            };
+        }
+
+        @Override
+        public CacheHelper getCoreCacheHelper() {
+            return null;
+        }
+
+        @Override
+        public CacheHelper getReaderCacheHelper() {
+            return null;
+        }
+    }
+
+    private static class LeafWrappingDirectoryReader extends FilterDirectoryReader {
+        private final UnaryOperator<LeafReader> leafWrapper;
+
+        LeafWrappingDirectoryReader(DirectoryReader in, UnaryOperator<LeafReader> leafWrapper) throws IOException {
+            super(in, new SubReaderWrapper() {
+                @Override
+                public LeafReader wrap(LeafReader reader) {
+                    return leafWrapper.apply(reader);
+                }
+            });
+            this.leafWrapper = leafWrapper;
+        }
+
+        @Override
+        protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) throws IOException {
+            return new LeafWrappingDirectoryReader(in, leafWrapper);
+        }
+
+        @Override
+        public CacheHelper getReaderCacheHelper() {
+            return null;
         }
     }
 

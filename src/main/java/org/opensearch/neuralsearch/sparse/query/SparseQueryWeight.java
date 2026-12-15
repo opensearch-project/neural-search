@@ -226,8 +226,6 @@ public class SparseQueryWeight extends Weight {
 
     private SparseVectorReader getCacheGatedForwardIndexReader(SparseVectorForwardIndex index, LeafReader leafReader, String fieldName)
         throws IOException {
-        // The search's leaf reader is wrapped by core (and possibly by security); the resolver reaches the codec's
-        // doc values only through wrappers known not to transform them, otherwise this reads nothing.
         SparseBinaryDocValuesPassThrough docValues = SparseBinaryDocValuesResolver.resolve(leafReader, fieldName);
         if (docValues == null) {
             return SparseVectorReader.NOOP_READER;
