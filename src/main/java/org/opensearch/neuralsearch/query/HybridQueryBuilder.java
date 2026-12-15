@@ -1264,7 +1264,11 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
                 // alone, and with nothing ranked round 2 is a match_none that returns no hits.
                 if (Objects.nonNull(rankedPageConsumerForThisQuery) && fusedQuery instanceof HybridFusionQueryBuilder) {
                     HybridFusionQueryBuilder rankedWindow = (HybridFusionQueryBuilder) fusedQuery;
-                    rankedPageConsumerForThisQuery.accept(rankedWindow.rankedIndices(), rankedWindow.rankedIds());
+                    rankedPageConsumerForThisQuery.accept(
+                        rankedWindow.rankedIndices(),
+                        rankedWindow.rankedIds(),
+                        rankedWindow.rankedShards()
+                    );
                 }
                 // Hand the now-known window to the placeholders installed above. Mutates nothing the request holds:
                 // the placeholders are already in it, and core rewrites them into the window on its next pass.

@@ -271,7 +271,7 @@ public class FusedExplanationMergerTests extends OpenSearchTestCase {
                     Level.DEBUG,
                     "*rescore explanation of ["
                         + INDEX
-                        + "#1] rebuilds to "
+                        + "#1#0] rebuilds to "
                         + roundTwo.getValue().floatValue()
                         + " but the hit scored 9.0 (*ulps apart, tolerance 4)*"
                 )
@@ -297,7 +297,7 @@ public class FusedExplanationMergerTests extends OpenSearchTestCase {
                     Level.DEBUG,
                     "*marked first pass of ["
                         + INDEX
-                        + "#1] does not carry the score round 2 ran with (0.5); naming the hit's score "
+                        + "#1#0] does not carry the score round 2 ran with (0.5); naming the hit's score "
                         + roundTwo.getValue().floatValue()
                         + "*"
                 )
@@ -523,7 +523,7 @@ public class FusedExplanationMergerTests extends OpenSearchTestCase {
         FusedDocExplanations collected = new FusedDocExplanations().combinationDescription(COMBINATION)
             .normalizationDescription(NORMALIZATION);
         collected.addDocument(
-            FusedDocExplanations.documentKey(INDEX, "1"),
+            FusedDocExplanations.documentKey(INDEX, "1", 0),
             0.4f,
             0.4f,
             List.of(new FusedDocExplanations.LegContribution(0, 0.4f, null))
@@ -601,6 +601,25 @@ public class FusedExplanationMergerTests extends OpenSearchTestCase {
         assertNotEquals(FusedDocExplanations.documentKey(INDEX, "1"), FusedDocExplanations.documentKey("other-index", "1"));
     }
 
+    /** Under custom routing the same _id can be two documents on two shards of one index (#1952): two keys, not one. */
+    public void testDocumentKey_whenSameIdOnTwoShards_thenTheKeysDiffer() {
+        SearchHit onShardZero = hit("dup", 1.0f);
+        SearchHit onShardOne = new SearchHit(0, "dup", null, null);
+        onShardOne.shard(new SearchShardTarget("node", new ShardId(INDEX, INDEX + "-uuid", 1), null, OriginalIndices.NONE));
+
+        assertEquals(FusedDocExplanations.documentKey(INDEX, "dup", 0), FusedDocExplanations.documentKey(onShardZero));
+        assertEquals(FusedDocExplanations.documentKey(INDEX, "dup", 1), FusedDocExplanations.documentKey(onShardOne));
+        assertNotEquals(FusedDocExplanations.documentKey(onShardZero), FusedDocExplanations.documentKey(onShardOne));
+    }
+
+    /** A hit without a shard cannot be keyed by one, so its key is the {@code _index} plus {@code _id} form. */
+    public void testDocumentKey_whenTheHitCarriesNoShard_thenTheKeyHasNoShard() {
+        SearchHit shardless = hit("dup", 1.0f);
+        shardless.shard(null); // keeps the _index the shard target set
+
+        assertEquals(FusedDocExplanations.documentKey(INDEX, "dup"), FusedDocExplanations.documentKey(shardless));
+    }
+
     /** One document, two legs, with a raw explanation under each. */
     private FusedDocExplanations collected(final String id, final float fusedScore, final float... normalizedScores) {
         return collectedRunAt(id, fusedScore, fusedScore, normalizedScores);
@@ -625,7 +644,7 @@ public class FusedExplanationMergerTests extends OpenSearchTestCase {
                 )
             );
         }
-        collected.addDocument(FusedDocExplanations.documentKey(INDEX, id), fusedScore, roundTwoScore, contributions);
+        collected.addDocument(FusedDocExplanations.documentKey(INDEX, id, 0), fusedScore, roundTwoScore, contributions);
         return collected;
     }
 

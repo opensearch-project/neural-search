@@ -12,10 +12,13 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import static org.opensearch.neuralsearch.common.MinClusterVersionUtil.MINIMAL_SUPPORTED_VERSION_FUSED_MODE_IN_HYBRID_QUERY;
+import static org.opensearch.neuralsearch.common.MinClusterVersionUtil.MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 
+import org.opensearch.Version;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.FilterStreamInput;
@@ -364,11 +367,11 @@ public class HybridFusionQueryBuilderTests extends OpenSearchTestCase {
     }
 
     public void testSerializationRoundTrip_whenStreamPinnedToMinimumSupportedVersion_thenAllThreeListsSurvive() throws Exception {
-        // This query's wire form carries three query lists and reads them unconditionally, with no TransportVersion gate:
-        // it is built only for a cluster whose every node supports fused mode (HybridQueryBuilder#requireClusterSupportsFusedMode)
-        // and has never shipped in a released version, so there is no older reader to stay compatible with. That makes the
-        // minimum supported version the ONLY version the format has to hold at — pin it here, so a future field added
-        // without a gate fails against the oldest peer the gate admits rather than only against Version.CURRENT.
+        // This query's wire form carries three query lists and reads them unconditionally: it is built only for a cluster
+        // whose every node supports fused mode (HybridQueryBuilder#requireClusterSupportsFusedMode), and 3.10.0 shipped
+        // exactly this layout. Fields added later (the shard numbers) are gated on the stream version. Pinning the minimum
+        // supported version here makes a future field added without a gate fail against the oldest peer the gate admits,
+        // rather than only against Version.CURRENT.
         HybridFusionQueryBuilder original = new HybridFusionQueryBuilder(
             new String[] { "d1", "d2" },
             new String[] { "idx", "idx" },
@@ -652,6 +655,23 @@ public class HybridFusionQueryBuilderTests extends OpenSearchTestCase {
         );
     }
 
+    public void testShardsMustBeParallelToIds() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new HybridFusionQueryBuilder(
+                new String[] { "d1", "d2" },
+                new String[] { "idx", "idx" },
+                new int[] { 0 },
+                new float[] { 1.0f, 0.5f },
+                List.of(),
+                List.of(),
+                List.of(),
+                null
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("[2] ids and [1] shards"));
+    }
+
     public void testArraysAreRevalidatedOffTheWire() throws Exception {
         // The wire constructor is the reason this is a real check rather than an assert, exactly as for the scores: the
         // length relation is not something a peer can be trusted to have preserved, and asserts are absent on a production
@@ -666,6 +686,66 @@ public class HybridFusionQueryBuilderTests extends OpenSearchTestCase {
             "baseline: the same byte layout deserializes when the three arrays do agree",
             readBackWithArrays(new String[] { "d1", "d2" }, new String[] { "idx", "idx" }, new float[] { 0.5f, 0.25f })
         );
+    }
+
+    /**
+     * A negative shard number matches no shard, so the document's Top clause would be dropped everywhere and it would come
+     * back unscored or not at all, with no error. A peer cannot be trusted to send valid ones, so they are checked off the
+     * wire, as the scores are.
+     */
+    public void testShardsAreRevalidatedOffTheWire_whenOneIsNegative_thenRefused() throws Exception {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> readBackWithShards(
+                new String[] { "d1", "d2" },
+                new String[] { "idx", "idx" },
+                new float[] { 0.5f, 0.25f },
+                new int[] { 0, -1 }
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("[-1]"));
+        assertArrayEquals(
+            "baseline: the same byte layout deserializes when every shard number is valid",
+            new int[] { 0, 1 },
+            readBackWithShards(new String[] { "d1", "d2" }, new String[] { "idx", "idx" }, new float[] { 0.5f, 0.25f }, new int[] { 0, 1 })
+                .rankedShards()
+        );
+    }
+
+    public void testShardsMustNotBeNegative() {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new HybridFusionQueryBuilder(
+                new String[] { "d1" },
+                new String[] { "idx" },
+                new int[] { -3 },
+                new float[] { 1.0f },
+                List.of(),
+                List.of(),
+                List.of(),
+                null
+            )
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("[-3]"));
+    }
+
+    /** As {@link #readBackWithArrays}, with the shard numbers on the wire too. */
+    private HybridFusionQueryBuilder readBackWithShards(String[] ids, String[] indices, float[] scores, int[] shards) throws Exception {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeFloat(AbstractQueryBuilder.DEFAULT_BOOST);
+            out.writeOptionalString(null);
+            out.writeStringArray(ids);
+            out.writeStringArray(indices);
+            out.writeFloatArray(scores);
+            out.writeNamedWriteableList(List.of());
+            out.writeNamedWriteableList(List.of());
+            out.writeNamedWriteableList(List.of());
+            out.writeBoolean(true);
+            out.writeVIntArray(shards);
+            try (StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), namedWriteableRegistry())) {
+                return new HybridFusionQueryBuilder(in);
+            }
+        }
     }
 
     /** Hand-writes this query's wire form with one chosen fused score — the only way to present a value the ctor refuses. */
@@ -685,9 +765,149 @@ public class HybridFusionQueryBuilderTests extends OpenSearchTestCase {
             out.writeNamedWriteableList(List.of());
             out.writeNamedWriteableList(List.of());
             out.writeNamedWriteableList(List.of());
+            out.writeBoolean(false); // no shard numbers
             try (StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), namedWriteableRegistry())) {
                 return new HybridFusionQueryBuilder(in);
             }
         }
+    }
+
+    // ---- custom routing: the same _id on two shards of one index (#1952) ----
+
+    /** {@code dup} lives on shard 0 and on shard 1 of one index as two documents; {@code p1} lives on shard 0. */
+    private HybridFusionQueryBuilder shardAddressedWindow() {
+        return new HybridFusionQueryBuilder(
+            new String[] { "dup", "p1", "dup" },
+            new String[] { "idx", "idx", "idx" },
+            new int[] { 0, 0, 1 },
+            new float[] { 1.0f, 0.7f, 0.3f },
+            List.of(),
+            List.of(),
+            List.of(),
+            null
+        );
+    }
+
+    private static float[] topBoosts(QueryBuilder query) {
+        List<QueryBuilder> should = ((BoolQueryBuilder) query).should();
+        float[] boosts = new float[should.size()];
+        for (int i = 0; i < boosts.length; i++) {
+            boosts[i] = should.get(i).boost();
+        }
+        return boosts;
+    }
+
+    public void testBuildSelfErasedQuery_whenShardsAreKnown_thenEachShardScoresOnlyItsOwnDocuments() {
+        HybridFusionQueryBuilder query = shardAddressedWindow();
+
+        assertArrayEquals("shard 0 scores its dup and p1", new float[] { 1.0f, 0.7f }, topBoosts(query.buildSelfErasedQuery(0)), 0.0f);
+        assertArrayEquals("shard 1 scores only its own dup", new float[] { 0.3f }, topBoosts(query.buildSelfErasedQuery(1)), 0.0f);
+    }
+
+    public void testBuildSelfErasedQuery_whenNoRankedDocumentIsOnTheShardAndNoTail_thenMatchesNothing() {
+        HybridFusionQueryBuilder query = shardAddressedWindow();
+
+        // An empty bool compiles to match_all, the opposite of "nothing ranked here".
+        assertTrue(query.buildSelfErasedQuery(2) instanceof MatchNoneQueryBuilder);
+    }
+
+    public void testBuildSelfErasedQuery_whenNoRankedDocumentIsOnTheShard_thenTheTailStillMatches() {
+        HybridFusionQueryBuilder query = new HybridFusionQueryBuilder(
+            new String[] { "dup" },
+            new String[] { "idx" },
+            new int[] { 0 },
+            new float[] { 1.0f },
+            List.of(new MatchQueryBuilder("title", "apple")),
+            List.of(),
+            List.of(),
+            null
+        );
+
+        BoolQueryBuilder onShardOne = (BoolQueryBuilder) query.buildSelfErasedQuery(1);
+        assertEquals("no Top clause on a shard without ranked documents", 0, onShardOne.should().size());
+        assertEquals("the Tail still decides the match set there", 1, onShardOne.filter().size());
+    }
+
+    public void testSerializationRoundTrip_whenShardsAreKnown_thenTheyAreCarried() throws Exception {
+        HybridFusionQueryBuilder original = shardAddressedWindow();
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        original.writeTo(out);
+        StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), namedWriteableRegistry());
+        HybridFusionQueryBuilder deserialized = new HybridFusionQueryBuilder(in);
+
+        assertEquals(original, deserialized);
+        assertEquals(0, in.available());
+        assertArrayEquals(new float[] { 0.3f }, topBoosts(deserialized.buildSelfErasedQuery(1)), 0.0f);
+    }
+
+    /**
+     * A 3.10 shard cannot read the shard numbers. Sending it both {@code dup} clauses would match both documents twice and
+     * sum the two scores, so the lower-ranked duplicate is left out and the shard gets that _id once, with the better-ranked
+     * document's score.
+     */
+    public void testSerialization_whenPeerPredatesShardAddressing_thenSameIndexAndIdIsSentOnce() throws Exception {
+        HybridFusionQueryBuilder original = shardAddressedWindow();
+
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setVersion(Version.V_3_10_0);
+        original.writeTo(out);
+        StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), namedWriteableRegistry());
+        in.setVersion(Version.V_3_10_0);
+        HybridFusionQueryBuilder deserialized = new HybridFusionQueryBuilder(in);
+
+        assertEquals(0, in.available());
+        assertEquals(List.of("dup", "p1"), Arrays.asList(deserialized.rankedIds()));
+        assertArrayEquals(new float[] { 1.0f, 0.7f }, topBoosts(deserialized.buildSelfErasedQuery()), 0.0f);
+        assertArrayEquals(
+            "no shard numbers, so every shard keeps every clause",
+            new float[] { 1.0f, 0.7f },
+            topBoosts(deserialized.buildSelfErasedQuery(1)),
+            0.0f
+        );
+    }
+
+    /**
+     * The shard-number gate has to name a release that reads the shard numbers. Behind the version under development it
+     * would send them to a released node that cannot read them.
+     */
+    public void testShardAddressingMinimumVersion_isNotBehindTheVersionUnderDevelopment() {
+        assertTrue(
+            "["
+                + MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING
+                + "] is behind the version under development ["
+                + Version.CURRENT
+                + "], so it names a release that cannot read the shard numbers",
+            MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING.onOrAfter(Version.CURRENT)
+        );
+        assertTrue(
+            "shard addressing came after the release that shipped fused mode",
+            MINIMAL_SUPPORTED_VERSION_FUSED_SHARD_ADDRESSING.after(MINIMAL_SUPPORTED_VERSION_FUSED_MODE_IN_HYBRID_QUERY)
+        );
+    }
+
+    public void testEquals_whenOnlyShardsDiffer_thenNotEqual() {
+        HybridFusionQueryBuilder onShardZero = new HybridFusionQueryBuilder(
+            new String[] { "dup" },
+            new String[] { "idx" },
+            new int[] { 0 },
+            new float[] { 1.0f },
+            List.of(),
+            List.of(),
+            List.of(),
+            null
+        );
+        HybridFusionQueryBuilder onShardOne = new HybridFusionQueryBuilder(
+            new String[] { "dup" },
+            new String[] { "idx" },
+            new int[] { 1 },
+            new float[] { 1.0f },
+            List.of(),
+            List.of(),
+            List.of(),
+            null
+        );
+
+        assertNotEquals(onShardZero, onShardOne);
     }
 }

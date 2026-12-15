@@ -318,7 +318,7 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         FusedDocExplanations collected = new FusedDocExplanations();
         collected.combinationDescription("arithmetic_mean combination of:").normalizationDescription("min_max normalization of:");
         collected.addDocument(
-            FusedDocExplanations.documentKey("test_index", "1"),
+            FusedDocExplanations.documentKey("test_index", "1", 0),
             0.75f,
             0.75f,
             List.of(new FusedDocExplanations.LegContribution(0, 0.5f, Explanation.match(2.0f, "leg")))
@@ -376,7 +376,7 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         FusedDocExplanations collected = new FusedDocExplanations();
         collected.combinationDescription("arithmetic_mean combination of:").normalizationDescription("min_max normalization of:");
         collected.addDocument(
-            FusedDocExplanations.documentKey("test_index", "1"),
+            FusedDocExplanations.documentKey("test_index", "1", 0),
             0.75f,
             0.75f,
             List.of(new FusedDocExplanations.LegContribution(0, 0.5f, Explanation.match(2.0f, "leg")))
@@ -815,7 +815,7 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         FusedDocExplanations collected = new FusedDocExplanations();
         collected.combinationDescription("arithmetic_mean combination of:").normalizationDescription("min_max normalization of:");
         collected.addDocument(
-            FusedDocExplanations.documentKey("test_index", "1"),
+            FusedDocExplanations.documentKey("test_index", "1", 0),
             0.75f,
             0.75f,
             List.of(new FusedDocExplanations.LegContribution(0, 0.5f, Explanation.match(2.0f, "leg")))
@@ -1457,7 +1457,7 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         FusedDocExplanations collected = new FusedDocExplanations();
         collected.combinationDescription("arithmetic_mean combination of:").normalizationDescription("min_max normalization of:");
         collected.addDocument(
-            FusedDocExplanations.documentKey("test_index", "1"),
+            FusedDocExplanations.documentKey("test_index", "1", 0),
             0.75f,
             0.75f,
             List.of(new FusedDocExplanations.LegContribution(0, 0.5f, Explanation.match(2.0f, "leg")))
