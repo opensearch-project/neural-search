@@ -554,6 +554,7 @@ final class HybridFusionOrchestrator {
         QueryBuilder substitute = new HybridFusionQueryBuilder(
             ranked.ids(),
             ranked.indices(),
+            ranked.shards(),
             ranked.scores(),
             tailNeeded ? legQueriesForTail(writtenLegs, legs, legHits, items, windowSize, legsPostFiltered) : List.of(),
             innerHitsLegs(legs),
@@ -678,12 +679,8 @@ final class HybridFusionOrchestrator {
      * may itself contain the separator, so the original identity is carried in a side map instead. To fusion and to every
      * normalizer the key stays opaque.
      *
-     * <p>One consequence the fast path makes observable: under custom routing the same {@code _id} can be indexed onto
-     * two shards of a single index as two distinct documents. Keying by {@code _index}+{@code _id} folds them into one
-     * fused entry, so the assembled page carries one hit — whereas round 2's {@code ids} clause matches both and returns
-     * two. The two paths therefore disagree on the count of such a document. This is a property of the composite keying,
-     * not new to the fast path, but the fast path is where it becomes visible in {@code hits}; a routing-partitioned
-     * index that guarantees {@code _id} uniqueness per shard does not hit it.
+     * <p>The key also carries the shard number (see {@link #documentKey}): under custom routing the same {@code _id} can
+     * be two documents on two shards of one index, and they must stay two fused entries on both paths.
      */
     private static RankedDocs computeRankedDocs(
         SearchHit[][] legHits,
@@ -765,7 +762,7 @@ final class HybridFusionOrchestrator {
             .normalizationDescription(String.format(Locale.ROOT, "%s normalization of:", normalizer.describe()));
         List<Map<String, Float>> legNormalizedScores = fused.legNormalizedScores();
         for (int doc = 0; doc < ranked.ids().length; doc++) {
-            String key = FusedDocExplanations.documentKey(ranked.indices()[doc], ranked.ids()[doc]);
+            String key = FusedDocExplanations.documentKey(ranked.hits()[doc]);
             List<FusedDocExplanations.LegContribution> contributions = new ArrayList<>(legNormalizedScores.size());
             for (int leg = 0; leg < legNormalizedScores.size(); leg++) {
                 Float normalizedScore = legNormalizedScores.get(leg).get(key);
@@ -787,22 +784,20 @@ final class HybridFusionOrchestrator {
     }
 
     /**
-     * Fusion key for a hit: its {@code _index}, the separator, and its {@code _id}. Every leg hit carries an index —
-     * {@link #requireHitsCarryTheirIndex} asserts it as the hits enter — so the key is always qualified.
+     * Fusion key for a hit: its {@code _index}, its {@code _id} and its shard number. Every leg hit carries an index, which
+     * {@link #requireHitsCarryTheirIndex} asserts as the hits enter, so the key is always qualified.
      *
-     * <p>Limitation in custom routing. {@code _index} + {@code _id} is not a total identity when custom routing is used:
-     * the same {@code _id} can be written to different shards of one index under different routing values, giving two
-     * genuinely distinct documents that share this key and are therefore fused as one.
-     *
-     * <p>Adding the routing value to the key would not fix it. Reading it is not the obstacle — round 2's matching surface
-     * is: the self-erased query addresses documents by {@code _id} and an {@code _index} term, with no way to express
-     * routing, so two docs split apart in the key resolve to the same clause, and Lucene folds identical SHOULD clauses by
-     * <i>summing</i> their boosts — both would come back scored as the sum, which is worse than fusing them as one. This
-     * is a limitation of how documents are addressed, not of how they are keyed.
+     * <p>The shard number is there for custom routing. {@code _id} is unique per shard, so the same {@code _id} written
+     * under two routing values to two shards of one index is two documents. Keyed by {@code _index} and {@code _id} alone
+     * they were fused as one: one leg score overwrote the other, and round 2's clause matched both. With the shard number
+     * they are two fused entries, and round 2 sends each entry's clause to its own shard only
+     * ({@link HybridFusionQueryBuilder#buildSelfErasedQuery(int)}). The shard number costs nothing to read: the
+     * coordinator sets it on every hit from the shard the hit came from. A document has one shard, so for every index
+     * without such a collision the key splits nothing and the ranking is unchanged.
      */
     private static String documentKey(SearchHit hit) {
         // Delegated so the rewrite and the response-side explanation attach build the same key from one definition.
-        return FusedDocExplanations.documentKey(hit.getIndex(), hit.getId());
+        return FusedDocExplanations.documentKey(hit);
     }
 
     /**
@@ -860,7 +855,7 @@ final class HybridFusionOrchestrator {
      * is not evidence about the request: a multi-index search whose window happens to be filled from one index still runs
      * round 2 against every requested index, where a sibling index's same-{@code _id} document would match the bare
      * {@code ids} clause and inherit that document's fused score. Deciding qualification from the window was exactly that
-     * bug — fusion keys documents by {@code _index + _id} (see {@link #documentKey}), and addressing them by {@code _id}
+     * bug: fusion keys documents by {@code _index}, {@code _id} and shard (see {@link #documentKey}), and addressing them by {@code _id}
      * alone merges back together what keying had correctly separated.
      *
      * <p>Qualifying always is free rather than a trade: {@code _index} is a constant field, so on the shard's own index
@@ -874,25 +869,44 @@ final class HybridFusionOrchestrator {
      * Nothing here tolerates a missing index on purpose — see that method for why a fallback would be worse.
      */
     private static RankedDocs toRankedDocs(Map<String, Float> scoresByKey, Map<String, SearchHit> identityByKey, int windowSize) {
-        List<Map.Entry<String, Float>> ranked = new ArrayList<>(scoresByKey.entrySet());
-        ranked.sort(Comparator.<Map.Entry<String, Float>>comparingDouble(e -> -e.getValue()).thenComparing(Map.Entry::getKey));
+        // Equal scores by _index, then _id, then shard. The two-part key keeps the order the ranking had before the shard
+        // joined the key: comparing the three-part key alone would put "a b#0" before "a#0", where "a" used to come first.
+        // It is built once per document here, not inside the comparator, which runs over every fused document.
+        List<RankCandidate> ranked = new ArrayList<>(scoresByKey.size());
+        for (Map.Entry<String, Float> entry : scoresByKey.entrySet()) {
+            SearchHit hit = identityByKey.get(entry.getKey());
+            ranked.add(new RankCandidate(entry.getKey(), entry.getValue(), FusedDocExplanations.documentKey(hit.getIndex(), hit.getId())));
+        }
+        ranked.sort(
+            Comparator.comparingDouble((RankCandidate candidate) -> -candidate.score())
+                .thenComparing(RankCandidate::indexAndId)
+                .thenComparing(RankCandidate::key)
+        );
         if (ranked.size() > windowSize) {
             ranked = ranked.subList(0, windowSize);
         }
         String[] ids = new String[ranked.size()];
         String[] indices = new String[ranked.size()];
+        int[] shards = new int[ranked.size()];
+        boolean everyShardKnown = true;
         float[] scores = new float[ranked.size()];
         SearchHit[] hits = new SearchHit[ranked.size()];
         for (int i = 0; i < ranked.size(); i++) {
-            String key = ranked.get(i).getKey();
+            String key = ranked.get(i).key();
             // Resolved through the side map, never by parsing the composite key — an _id may contain the separator.
             SearchHit hit = identityByKey.get(key);
             ids[i] = hit.getId();
             indices[i] = hit.getIndex();
-            scores[i] = scoreAboveTail(ranked.get(i).getValue());
+            if (Objects.isNull(hit.getShard())) {
+                everyShardKnown = false;
+            } else {
+                shards[i] = hit.getShard().getShardId().id();
+            }
+            scores[i] = scoreAboveTail(ranked.get(i).score());
             hits[i] = hit;
         }
-        return new RankedDocs(ids, indices, scores, hits);
+        // A ranked doc without a shard cannot be confined to one, so none is: round 2 then addresses by _index and _id.
+        return new RankedDocs(ids, indices, everyShardKnown ? shards : null, scores, hits);
     }
 
     /**
@@ -1440,7 +1454,7 @@ final class HybridFusionOrchestrator {
     }
 
     /**
-     * How many documents the legs will fuse to: the distinct {@code (_index, _id)} count across their returned hits, cut to
+     * How many documents the legs will fuse to: the distinct {@code (_index, _id, shard)} count across their returned hits, cut to
      * the window. Equal to {@code ranked.ids().length} by construction — {@link #toRankedDocs} sorts the same key set and
      * cuts it to {@code windowSize} without dropping anything else — but derived from the responses alone, so it can be
      * asked before fusion runs and without re-running it.
@@ -1515,12 +1529,17 @@ final class HybridFusionOrchestrator {
         return totals;
     }
 
+    /** One fused document while the window is sorted: its fusion key, fused score and {@code _index} + {@code _id} key. */
+    private record RankCandidate(String key, float score, String indexAndId) {
+    }
+
     /** The fused window in score order. {@code indices} is parallel to {@code ids} and fully populated — every entry names
      *  the index the document was found in, which is what lets round 2 address it unambiguously. {@code hits} is the leg
      *  hit each document was taken from (the first leg that returned it), which is what the fast path assembles the page
      *  from: every leg fetches the same fields for the same document, so any leg's instance carries what round 2 would
-     *  have fetched. */
-    private record RankedDocs(String[] ids, String[] indices, float[] scores, SearchHit[] hits) {
+     *  have fetched. {@code shards} is the shard number of each document, parallel to {@code ids}, or {@code null} when
+     *  any hit came without one. */
+    private record RankedDocs(String[] ids, String[] indices, int[] shards, float[] scores, SearchHit[] hits) {
     }
 
     // ---- fast path: answer from the legs, no round 2 ----
@@ -1839,7 +1858,7 @@ final class HybridFusionOrchestrator {
                     return byShard;
                 }
             }
-            // toRankedDocs sorted equal scores by the composite _index + _id key, so ranked position is that order.
+            // toRankedDocs sorted equal scores by _index, then _id, then shard, so ranked position is that order.
             return Integer.compare(a, b);
         });
         return order;

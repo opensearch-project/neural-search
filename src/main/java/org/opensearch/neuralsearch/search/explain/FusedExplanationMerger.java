@@ -84,7 +84,7 @@ public final class FusedExplanationMerger {
             if (Objects.isNull(hit.getIndex()) || Objects.isNull(hit.getId())) {
                 continue;
             }
-            String key = FusedDocExplanations.documentKey(hit.getIndex(), hit.getId());
+            String key = FusedDocExplanations.documentKey(hit);
             // The hit's score is handed over as it is, NaN included: a request that sorts without tracking scores has no
             // final score for the tree to describe, and {@link FusedDocExplanations#explain} is what decides that. Round 2's
             // own tree goes with it so that a rescore's explanation can be kept around the fused breakdown.

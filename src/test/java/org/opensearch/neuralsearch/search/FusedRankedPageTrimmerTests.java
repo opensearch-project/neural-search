@@ -27,9 +27,13 @@ public class FusedRankedPageTrimmerTests extends OpenSearchTestCase {
     private static final TotalHits UNION = new TotalHits(55, TotalHits.Relation.EQUAL_TO);
 
     private static SearchHit hit(String index, String id, float score) {
+        return hit(index, id, 0, score);
+    }
+
+    private static SearchHit hit(String index, String id, int shard, float score) {
         SearchHit hit = new SearchHit(0, id, Map.of(), Map.of());
         hit.score(score);
-        hit.shard(new SearchShardTarget("node-1", new ShardId(new Index(index, index + "-uuid"), 0), null, OriginalIndices.NONE));
+        hit.shard(new SearchShardTarget("node-1", new ShardId(new Index(index, index + "-uuid"), shard), null, OriginalIndices.NONE));
         return hit;
     }
 
@@ -76,6 +80,48 @@ public class FusedRankedPageTrimmerTests extends OpenSearchTestCase {
         assertEquals("grp", trimmed.getHits().getCollapseField());
         assertArrayEquals("collapse values stay parallel to the hits", new Object[] { "g1", "g2" }, trimmed.getHits().getCollapseValues());
         assertEquals(response.getTotalShards(), trimmed.getTotalShards());
+    }
+
+    /**
+     * Under custom routing the same {@code _id} can be two documents on two shards of one index (#1952). Only the one on
+     * shard 0 was ranked, so the one on shard 1 is a Tail-only document and is trimmed.
+     */
+    public void testGetMergedResponse_whenOnlyOneOfTwoSameIdDocumentsIsRanked_thenTheOtherIsDropped() {
+        FusedRankedPageTrimmer trimmer = new FusedRankedPageTrimmer();
+        trimmer.consumer().accept(new String[] { "idx", "idx" }, new String[] { "dup", "b" }, new int[] { 0, 1 });
+        SearchHit ranked = hit("idx", "dup", 0, 0.9f);
+        SearchHit b = hit("idx", "b", 1, 0.5f);
+        SearchResponse response = response(new SearchHit[] { ranked, b, hit("idx", "dup", 1, 0.0f) }, null);
+
+        SearchHit[] page = trimmer.getMergedResponse(response).getHits().getHits();
+
+        assertEquals(2, page.length);
+        assertSame(ranked, page[0]);
+        assertSame(b, page[1]);
+    }
+
+    public void testGetMergedResponse_whenBothSameIdDocumentsAreRanked_thenBothStay() {
+        FusedRankedPageTrimmer trimmer = new FusedRankedPageTrimmer();
+        trimmer.consumer().accept(new String[] { "idx", "idx" }, new String[] { "dup", "dup" }, new int[] { 1, 0 });
+        SearchResponse response = response(new SearchHit[] { hit("idx", "dup", 1, 0.9f), hit("idx", "dup", 0, 0.5f) }, null);
+        assertSame(response, trimmer.getMergedResponse(response));
+    }
+
+    /** A hit without a shard cannot be matched by shard, so its membership falls back to {@code _index} plus {@code _id}. */
+    public void testGetMergedResponse_whenAHitCarriesNoShard_thenItIsMatchedByIndexAndId() {
+        FusedRankedPageTrimmer trimmer = new FusedRankedPageTrimmer();
+        trimmer.consumer().accept(new String[] { "idx" }, new String[] { "a" }, new int[] { 3 });
+        SearchHit shardless = new SearchHit(0, "a", Map.of(), Map.of());
+        shardless.score(0.9f);
+        // Setting a shard target sets the index, and clearing the target afterwards keeps the index.
+        shardless.shard(new SearchShardTarget("node-1", new ShardId(new Index("idx", "idx-uuid"), 3), null, OriginalIndices.NONE));
+        shardless.shard(null);
+        SearchHit unranked = hit("idx", "x", 3, 0.0f);
+
+        SearchHit[] page = trimmer.getMergedResponse(response(new SearchHit[] { shardless, unranked }, null)).getHits().getHits();
+
+        assertEquals(1, page.length);
+        assertSame(shardless, page[0]);
     }
 
     public void testGetMergedResponse_whenAHitCarriesNoId_thenThePageIsReturnedAsIs() {

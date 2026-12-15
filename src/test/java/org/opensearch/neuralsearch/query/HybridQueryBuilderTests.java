@@ -2665,7 +2665,7 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertNotNull(
             "and it describes a document the legs actually ranked",
             published.get()
-                .explain(org.opensearch.neuralsearch.search.explain.FusedDocExplanations.documentKey("test-index", "2"), Float.NaN)
+                .explain(org.opensearch.neuralsearch.search.explain.FusedDocExplanations.documentKey("test-index", "2", 0), Float.NaN)
         );
     }
 
@@ -3679,9 +3679,13 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertEquals(7, ((HybridQueryBuilder) projected.get(0)).paginationDepth().intValue());
     }
 
+    /** The shard numbers the last {@link #rankedWindowPublishedFor} call saw handed to the page, parallel to its keys. */
+    private int[] publishedShards;
+
     /**
      * Runs a fused request end to end through round 1 — legs answered — with a ranked-page consumer attached, and returns
-     * the {@code _index}/{@code _id} pairs the rewrite handed it, or {@code null} when it handed nothing.
+     * the {@code _index}/{@code _id} pairs the rewrite handed it, or {@code null} when it handed nothing. The
+     * shard numbers handed with them go to {@link #publishedShards}.
      */
     private List<String> rankedWindowPublishedFor(HybridQueryBuilder builder, SearchSourceBuilder source) {
         return rankedWindowPublishedFor(builder, source, legItem(Map.of("1", 0.9f, "2", 0.5f)), legItem(Map.of("2", 0.8f, "3", 0.4f)));
@@ -3694,7 +3698,8 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         org.opensearch.action.search.MultiSearchResponse.Item... legItems
     ) {
         java.util.concurrent.atomic.AtomicReference<List<String>> published = new java.util.concurrent.atomic.AtomicReference<>();
-        builder.fusedRankedPageConsumer((indices, ids) -> {
+        builder.fusedRankedPageConsumer((indices, ids, shards) -> {
+            publishedShards = shards;
             List<String> keys = new ArrayList<>();
             for (int i = 0; i < ids.length; i++) {
                 keys.add(indices[i] + "/" + ids[i]);
@@ -3727,6 +3732,8 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         HybridQueryBuilder withDepth = fusedBuilder(new HashMap<>());
         withDepth.paginationDepth(10);
         assertEquals(rankedWindow, new HashSet<>(rankedWindowPublishedFor(withDepth, new SearchSourceBuilder().query(withDepth))));
+        // Each ranked document's shard goes with it, so the page keeps one of two same-_id documents on two shards (#1952).
+        assertArrayEquals("the leg hits are all on shard 0", new int[] { 0, 0, 0 }, publishedShards);
 
         // Not only with pagination_depth: every fused page ends at the ranked documents.
         HybridQueryBuilder windowOnly = fusedBuilder(new HashMap<>(Map.of("window_size", 50)));
