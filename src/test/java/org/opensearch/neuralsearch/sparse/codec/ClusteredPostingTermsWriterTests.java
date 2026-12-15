@@ -14,6 +14,7 @@ import org.apache.lucene.backward_codecs.lucene101.Lucene101PostingsFormat;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.SegmentWriteState;
@@ -27,15 +28,28 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.opensearch.neuralsearch.sparse.AbstractSparseTestBase;
 import org.opensearch.neuralsearch.sparse.TestsPrepareUtils;
+import org.opensearch.neuralsearch.sparse.accessor.SparseVectorReader;
+import org.opensearch.neuralsearch.sparse.cache.CacheKey;
+import org.opensearch.neuralsearch.sparse.cache.ClusteredPostingCache;
+import org.opensearch.neuralsearch.sparse.cache.ForwardIndexCache;
+import org.opensearch.neuralsearch.sparse.common.ValueEncoder;
 import org.opensearch.neuralsearch.sparse.data.DocWeight;
 import org.opensearch.neuralsearch.sparse.data.DocumentCluster;
 import org.opensearch.neuralsearch.sparse.data.PostingClusters;
+import org.opensearch.neuralsearch.sparse.data.SparseVector;
+import org.opensearch.neuralsearch.sparse.quantization.ByteQuantizationUtil;
+import org.opensearch.neuralsearch.sparse.quantization.ByteQuantizer;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doNothing;
@@ -48,11 +62,15 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.encode;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.hasVector;
+import static org.opensearch.neuralsearch.sparse.TestsPrepareUtils.vectorOf;
 
 public class ClusteredPostingTermsWriterTests extends AbstractSparseTestBase {
 
     private static final int VERSION = 1;
     private static final String CODEC_NAME = "test_codec";
+    private static final int FORWARD_ONLY_MAX_DOC = 80;
 
     private SegmentWriteState mockWriteState;
     private ClusteredPostingTermsWriter clusteredPostingTermsWriter;
@@ -210,6 +228,56 @@ public class ClusteredPostingTermsWriterTests extends AbstractSparseTestBase {
     }
 
     @SneakyThrows
+    public void test_finishTerm_whenForwardIndexCacheIsColdAndDocIdsGoBackward_thenReadsEachDocFromAFreshIterator() {
+        // On a forward-index cache miss, flush-time clustering reads each vector through the pass-through that
+        // SparseDocValuesProducer hands out. The second term's posting lies below every doc the first term read, so its
+        // first read goes backward whatever centers RandomClusteringAlgorithm picks.
+        when(mockSegmentInfo.maxDoc()).thenReturn(FORWARD_ONLY_MAX_DOC);
+        when(mockFieldInfo.getIndexOptions()).thenReturn(IndexOptions.DOCS_AND_FREQS);
+        when(mockFieldInfo.attributes()).thenReturn(prepareAttributes(true, 10, 0.5f, FORWARD_ONLY_MAX_DOC, 0.4f));
+        // What SparseDocValuesFormat#fieldsProducer returns, over a delegate whose doc values only move forward
+        when(mockDocValuesFormat.fieldsProducer(any(SegmentReadState.class))).thenAnswer(
+            invocation -> new SparseDocValuesProducer(invocation.getArgument(0), mockDocValuesProducer)
+        );
+        List<ForwardOnlyBinaryDocValues> opened = new ArrayList<>();
+        when(mockDocValuesProducer.getBinary(mockFieldInfo)).thenAnswer(invocation -> {
+            ForwardOnlyBinaryDocValues values = new ForwardOnlyBinaryDocValues();
+            opened.add(values);
+            return values;
+        });
+        CacheKey key = new CacheKey(mockSegmentInfo, mockFieldInfo);
+        ForwardIndexCache.getInstance().onIndexRemoval(key);
+        ClusteredPostingCache.getInstance().onIndexRemoval(key);
+        try {
+            // init again so that docsSeen covers the stubbed maxDoc
+            clusteredPostingTermsWriter.init(mockIndexOutput, mockWriteState);
+            clusteredPostingTermsWriter.setFieldAndMaxDoc(mockFieldInfo, FORWARD_ONLY_MAX_DOC, false);
+
+            Set<Integer> upperDocs = docsWithVectorIn(FORWARD_ONLY_MAX_DOC / 2, FORWARD_ONLY_MAX_DOC);
+            Set<Integer> lowerDocs = docsWithVectorIn(0, FORWARD_ONLY_MAX_DOC / 2);
+            writeTerm("upper", upperDocs);
+            writeTerm("lower", lowerDocs);
+
+            // A doc whose read failed would be missing from its term's clusters, so from the segment's posting list
+            assertEquals(upperDocs, clusteredDocIds(key, "upper"));
+            assertEquals(lowerDocs, clusteredDocIds(key, "lower"));
+            SparseVectorReader forwardIndex = ForwardIndexCache.getInstance().get(key).getReader();
+            ByteQuantizer byteQuantizer = ByteQuantizationUtil.getByteQuantizerIngest(mockFieldInfo);
+            for (int docId = 0; docId < FORWARD_ONLY_MAX_DOC; docId++) {
+                SparseVector expected = hasVector(docId) ? new SparseVector(vectorOf(docId), byteQuantizer) : null;
+                assertEquals("cached vector of doc " + docId, expected, forwardIndex.read(docId));
+            }
+            for (ForwardOnlyBinaryDocValues values : opened) {
+                assertEquals("backward advanceExact calls on one iterator", 0, values.backwardAdvances);
+            }
+            assertTrue("a backward read opens a fresh iterator from the producer", opened.size() > 1);
+        } finally {
+            ForwardIndexCache.getInstance().onIndexRemoval(key);
+            ClusteredPostingCache.getInstance().onIndexRemoval(key);
+        }
+    }
+
+    @SneakyThrows
     public void test_startDoc_withValidDocId() {
         clusteredPostingTermsWriter.startDoc(1, 10);
         // No assertion needed, we're just verifying it doesn't throw an exception
@@ -287,5 +355,127 @@ public class ClusteredPostingTermsWriterTests extends AbstractSparseTestBase {
 
         // Verify calls this.close()
         verify(clusteredPostingTermsWriter, times(1)).close();
+    }
+
+    private static Set<Integer> docsWithVectorIn(int fromDocId, int toDocId) {
+        return IntStream.range(fromDocId, toDocId)
+            .filter(TestsPrepareUtils::hasVector)
+            .boxed()
+            .collect(Collectors.toCollection(TreeSet::new));
+    }
+
+    // Writes a term the way flush does: PushPostingsWriterBase#writeTerm calls startTerm, startDoc per doc and finishTerm.
+    private void writeTerm(String term, Set<Integer> docIds) throws IOException {
+        int[] docs = docIds.stream().mapToInt(Integer::intValue).sorted().toArray();
+        TermsEnum termsEnum = mock(TermsEnum.class);
+        when(termsEnum.postings(any(), anyInt())).thenReturn(new PostingsEnum() {
+            private int index = -1;
+
+            @Override
+            public int docID() {
+                return index < 0 ? -1 : index < docs.length ? docs[index] : NO_MORE_DOCS;
+            }
+
+            @Override
+            public int nextDoc() {
+                index++;
+                return docID();
+            }
+
+            @Override
+            public int advance(int target) throws IOException {
+                return slowAdvance(target);
+            }
+
+            @Override
+            public long cost() {
+                return docs.length;
+            }
+
+            @Override
+            public int freq() {
+                return ValueEncoder.encodeFeatureValue(1.0f);
+            }
+
+            @Override
+            public int nextPosition() {
+                return -1;
+            }
+
+            @Override
+            public int startOffset() {
+                return -1;
+            }
+
+            @Override
+            public int endOffset() {
+                return -1;
+            }
+
+            @Override
+            public BytesRef getPayload() {
+                return null;
+            }
+        });
+        assertNotNull(clusteredPostingTermsWriter.write(new BytesRef(term), termsEnum, null));
+    }
+
+    private static Set<Integer> clusteredDocIds(CacheKey key, String term) throws IOException {
+        Set<Integer> docIds = new TreeSet<>();
+        for (DocumentCluster cluster : ClusteredPostingCache.getInstance().get(key).getReader().read(new BytesRef(term)).getClusters()) {
+            cluster.iterator().forEachRemaining(docWeight -> docIds.add(docWeight.getDocID()));
+        }
+        return docIds;
+    }
+
+    /**
+     * Doc values with a vector on even docs only, forward-only like Lucene's: a backward advanceExact reports the document
+     * as missing, as an IndexedDISI SPARSE block does, and is counted.
+     */
+    private static final class ForwardOnlyBinaryDocValues extends BinaryDocValues {
+        private int doc = -1;
+        private int backwardAdvances;
+
+        @Override
+        public boolean advanceExact(int target) {
+            if (target < doc) {
+                backwardAdvances++;
+                return false;
+            }
+            doc = target;
+            return hasVector(target);
+        }
+
+        @Override
+        public BytesRef binaryValue() throws IOException {
+            return encode(vectorOf(doc));
+        }
+
+        @Override
+        public int docID() {
+            return doc;
+        }
+
+        @Override
+        public int nextDoc() {
+            return advance(doc + 1);
+        }
+
+        @Override
+        public int advance(int target) {
+            doc = target;
+            while (doc < FORWARD_ONLY_MAX_DOC && hasVector(doc) == false) {
+                doc++;
+            }
+            if (doc >= FORWARD_ONLY_MAX_DOC) {
+                doc = NO_MORE_DOCS;
+            }
+            return doc;
+        }
+
+        @Override
+        public long cost() {
+            return FORWARD_ONLY_MAX_DOC / 2;
+        }
     }
 }

@@ -12,7 +12,6 @@ import org.apache.lucene.codecs.DocValuesFormat;
 import org.apache.lucene.codecs.DocValuesProducer;
 import org.apache.lucene.codecs.NormsProducer;
 import org.apache.lucene.codecs.PushPostingsWriterBase;
-import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.SegmentReadState;
@@ -122,9 +121,9 @@ public class ClusteredPostingTermsWriter extends PushPostingsWriterBase {
         );
         try {
             this.docValuesProducer = fmt.fieldsProducer(readState);
-            BinaryDocValues binaryDocValues = this.docValuesProducer.getBinary(fieldInfo);
-            if (binaryDocValues != null) {
-                luceneReader = new SparseBinaryDocValuesPassThrough(binaryDocValues, this.state.segmentInfo, fieldInfo);
+            // SparseDocValuesProducer hands out a pass-through, which re-opens its own iterator when a read goes backward
+            if (this.docValuesProducer.getBinary(fieldInfo) instanceof SparseBinaryDocValuesPassThrough passThrough) {
+                luceneReader = passThrough;
             }
         } catch (Exception e) {
             log.error("Failed to retrieve lucene reader");

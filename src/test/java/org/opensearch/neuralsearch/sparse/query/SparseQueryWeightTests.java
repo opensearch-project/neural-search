@@ -33,6 +33,7 @@ import org.opensearch.neuralsearch.sparse.AbstractSparseTestBase;
 import org.opensearch.neuralsearch.sparse.TestsPrepareUtils;
 import org.opensearch.neuralsearch.sparse.accessor.SparseVectorReader;
 import org.opensearch.neuralsearch.sparse.algorithm.SparseEngine;
+import org.opensearch.neuralsearch.sparse.cache.CacheGatedForwardIndexReader;
 import org.opensearch.neuralsearch.sparse.cache.ForwardIndexCache;
 import org.opensearch.neuralsearch.sparse.cache.ForwardIndexCacheItem;
 import org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesPassThrough;
@@ -350,25 +351,36 @@ public class SparseQueryWeightTests extends AbstractSparseTestBase {
             .filterResults(filterResults)
             .build();
 
+        SparseBinaryDocValuesPassThrough mockDocValues = mock(SparseBinaryDocValuesPassThrough.class);
+        when(sparseSegmentReader.getBinaryDocValues(FIELD_NAME)).thenReturn(mockDocValues);
+        SparseVectorReader mockCacheReader = mock(SparseVectorReader.class);
+        when(mockCacheReader.read(0)).thenReturn(createVector(1, 1, 3, 2, 5, 3));
+        when(mockForwardIndexCacheItem.getReader()).thenReturn(mockCacheReader);
+
         SparseQueryWeight weight = new SparseQueryWeight(queryWithFilter, mockSearcher, ScoreMode.COMPLETE, 1.0f, mockForwardIndexCache);
         ScorerSupplier scorerSupplier = weight.scorerSupplier(leafReaderContext);
 
         assertNotNull("ScorerSupplier should not be null", scorerSupplier);
         Scorer scorer = scorerSupplier.get(0);
-        assertNotNull("Scorer should not be null", scorer);
+        assertTrue(scorer instanceof ExactMatchScorer);
+        // A NOOP forward index reader would still return the document, with a score of zero.
+        assertEquals(0, scorer.iterator().nextDoc());
+        assertTrue("doc 0 must be scored from its forward index vector", scorer.score() > 0);
     }
 
     public void testSparseBinaryDocValuesPassThroughPath() throws Exception {
-        // Mock SparseBinaryDocValuesPassThrough
+        // Mock SparseBinaryDocValuesPassThrough for the query's field only, so that reading any other field gets nothing
+        String queryFieldName = sparseVectorQuery.getFieldName();
         SparseBinaryDocValuesPassThrough mockDocValues = mock(SparseBinaryDocValuesPassThrough.class);
-        when(sparseSegmentReader.getBinaryDocValues(FIELD_NAME)).thenReturn(mockDocValues);
+        when(sparseSegmentReader.getBinaryDocValues(queryFieldName)).thenReturn(mockDocValues);
 
         SparseQueryWeight weight = new SparseQueryWeight(sparseVectorQuery, mockSearcher, ScoreMode.COMPLETE, 1.0f, mockForwardIndexCache);
         ScorerSupplier scorerSupplier = weight.scorerSupplier(leafReaderContext);
 
         assertNotNull("ScorerSupplier should not be null", scorerSupplier);
         Scorer scorer = scorerSupplier.get(0);
-        assertNotNull("Scorer should not be null", scorer);
+        assertTrue(scorer instanceof OrderedPostingWithClustersScorer);
+        assertTrue(((OrderedPostingWithClustersScorer) scorer).getReader() instanceof CacheGatedForwardIndexReader);
     }
 
     public void test_selectScorer() throws IOException {
@@ -379,6 +391,7 @@ public class SparseQueryWeightTests extends AbstractSparseTestBase {
         SparseQueryWeight weight = new SparseQueryWeight(sparseVectorQuery, mockSearcher, ScoreMode.COMPLETE, 1.0f, mockForwardIndexCache);
         Scorer scorer = weight.selectScorer(sparseVectorQuery, leafReaderContext, segmentInfo);
         assertTrue(scorer instanceof OrderedPostingWithClustersScorer);
+        assertTrue(((OrderedPostingWithClustersScorer) scorer).getReader() instanceof CacheGatedForwardIndexReader);
     }
 
     public void test_selectScorerWithFilter() throws IOException {

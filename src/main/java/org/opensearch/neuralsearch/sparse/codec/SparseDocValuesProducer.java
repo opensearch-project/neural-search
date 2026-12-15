@@ -53,7 +53,12 @@ public class SparseDocValuesProducer extends DocValuesProducer {
         if (SparseFieldUtils.getSparseEngine(field) == SparseEngine.NATIVE) {
             return this.delegate.getBinary(field);
         }
-        return new SparseBinaryDocValuesPassThrough(this.delegate.getBinary(field), state.segmentInfo, field);
+        return new SparseBinaryDocValuesPassThrough(
+            this.delegate.getBinary(field),
+            () -> this.delegate.getBinary(field),
+            state.segmentInfo,
+            field
+        );
     }
 
     @Override
