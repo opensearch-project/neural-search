@@ -44,7 +44,7 @@ public abstract class RescoringRerankProcessor extends RerankProcessor {
      * Generate a list of new scores for all of the documents, given the scoring context
      * @param response search results to rescore
      * @param rerankingContext extra information needed to score the search results; e.g. model id
-     * @param listener be async. recieves the list of new scores
+     * @param listener be async. receives the list of new scores
      */
     public abstract void rescoreSearchResponse(
         final SearchResponse response,
