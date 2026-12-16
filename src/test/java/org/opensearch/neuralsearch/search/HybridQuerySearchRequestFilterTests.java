@@ -35,6 +35,7 @@ import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.MatchQueryBuilder;
 import org.opensearch.neuralsearch.query.HybridQueryBuilder;
@@ -140,6 +141,61 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
         searchRequest.searchType(SearchType.DFS_QUERY_THEN_FETCH);
         filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
         verify(listener).onFailure(any(IllegalArgumentException.class));
+    }
+
+    public void testApply_whenCollapseInnerHitsExpansionWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        BoolQueryBuilder groupQuery = QueryBuilders.boolQuery().must(hybridQuery).filter(new MatchQueryBuilder("group", "one"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(groupQuery));
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    public void testApply_whenNestedQueryWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("nested.field", "value"));
+        SearchRequest searchRequest = new SearchRequest("test_index").source(
+            new SearchSourceBuilder().query(QueryBuilders.nestedQuery("nested", hybridQuery, org.apache.lucene.search.join.ScoreMode.Max))
+        );
+        Task task = mock(Task.class);
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+        filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+        verify(listener, never()).onFailure(any());
+        verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+    }
+
+    /**
+     * The filter refuses no wrapped hybrid: a hybrid in a boosting query's negative clause only decides which documents are
+     * demoted, so it is served, and every other wrapper is left to the shard-side check, which sees the Lucene query.
+     */
+    public void testApply_whenBoolOrBoostingWrapsClassicHybrid_thenProceeds() {
+        HybridQueryBuilder hybridQuery = new HybridQueryBuilder();
+        hybridQuery.add(new MatchQueryBuilder("field", "value"));
+        for (QueryBuilder wrapper : List.of(
+            QueryBuilders.boolQuery().must(hybridQuery),
+            QueryBuilders.boostingQuery(hybridQuery, new MatchAllQueryBuilder()).negativeBoost(0.5f),
+            QueryBuilders.boostingQuery(new MatchAllQueryBuilder(), hybridQuery).negativeBoost(0.5f)
+        )) {
+            SearchRequest searchRequest = new SearchRequest("test_index").source(new SearchSourceBuilder().query(wrapper));
+            Task task = mock(Task.class);
+            ActionListener<ActionResponse> listener = mock(ActionListener.class);
+            ActionFilterChain<SearchRequest, ActionResponse> chain = mock(ActionFilterChain.class);
+
+            filter.apply(task, SearchAction.NAME, searchRequest, listener, chain);
+
+            verify(listener, never()).onFailure(any());
+            verify(chain).proceed(eq(task), eq(SearchAction.NAME), same(searchRequest), any());
+        }
     }
 
     /**
