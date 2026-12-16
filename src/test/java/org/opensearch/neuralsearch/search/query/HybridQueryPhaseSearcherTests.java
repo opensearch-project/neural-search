@@ -2530,6 +2530,16 @@ public class HybridQueryPhaseSearcherTests extends OpenSearchQueryTestCase {
         }));
     }
 
+    /** The earlier check walks a dis_max with no hybrid inside to the end and finds nothing. */
+    public void testContainsWrappedHybridQuery_whenDisMaxOfTermQueriesAndClusterIsMixed_thenNotFound() {
+        NeuralSearchClusterTestUtils.setUpClusterService(Version.V_3_10_0);
+        Query query = new DisjunctionMaxQuery(
+            List.of(new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT1)), new TermQuery(new Term(TEXT_FIELD_NAME, QUERY_TEXT2))),
+            0.0f
+        );
+        assertFalse(HybridQueryPhaseSearcher.containsWrappedHybridQuery(query, () -> 20));
+    }
+
     // The dis_max, constant_score, boost and depth-limit shapes above, through searchWith while the cluster is mixed: setup()
     // puts every node on the version under development, so the tests above run the visitor-based check, and these the
     // earlier one (LegacyWrappedHybridQueryCheck)
