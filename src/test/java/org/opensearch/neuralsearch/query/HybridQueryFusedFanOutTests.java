@@ -925,12 +925,29 @@ public class HybridQueryFusedFanOutTests extends OpenSearchQueryTestCase {
         assertEquals(List.of(2), fanOut.legCountPerMultiSearch());
     }
 
-    /** {@code neural_knn} exposes nothing to {@code visit}; the reachability walk reads its filter, so a fused hybrid there is admitted. */
+    /** The shared fused-request walk makes both reachability and leg counting see a fused hybrid in a {@code neural_knn} filter. */
     @SneakyThrows
-    public void testFusedHybridInANeuralKnnFilter_isAdmitted() {
-        FanOut fanOut = drive(request(neuralKnn(nestedChain(1))));
+    public void testFusedHybridInANeuralKnnFilter_isCountedAndAdmitted() {
+        QueryBuilder query = neuralKnn(nestedChain(1));
 
-        assertEquals("admitted, and fans out once", List.of(2), fanOut.legCountPerMultiSearch());
+        assertEquals("the budget sees both fused legs", 2, HybridQueryBuilder.countFusedLegSearches(query));
+        FanOut fanOut = drive(request(query));
+
+        assertEquals("the reachability guard admits it and it fans out once", 1, fanOut.multiSearches());
+        assertEquals(List.of(2), fanOut.legCountPerMultiSearch());
+    }
+
+    /** The shared fused-request walk makes both guards see through two accept-only {@code boosting} levels. */
+    @SneakyThrows
+    public void testFusedHybridTwoLevelsBelowBoosting_isCountedAndAdmitted() {
+        QueryBuilder inner = QueryBuilders.boostingQuery(nestedChain(1), QueryBuilders.matchAllQuery()).negativeBoost(0.5f);
+        QueryBuilder query = QueryBuilders.boostingQuery(inner, QueryBuilders.matchAllQuery()).negativeBoost(0.5f);
+
+        assertEquals("the budget sees both fused legs", 2, HybridQueryBuilder.countFusedLegSearches(query));
+        FanOut fanOut = drive(request(query));
+
+        assertEquals("the reachability guard admits it and it fans out once", 1, fanOut.multiSearches());
+        assertEquals(List.of(2), fanOut.legCountPerMultiSearch());
     }
 
     /**

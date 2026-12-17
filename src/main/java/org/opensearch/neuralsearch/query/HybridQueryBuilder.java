@@ -1836,13 +1836,13 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
             return false;
         }
         boolean[] found = new boolean[1];
-        QueryBuilderTreeWalker.walk(query, (queryBuilder, depth) -> {
+        walkFusedRequestQuery(query, (queryBuilder, depth) -> {
             if (queryBuilder == this) {
                 found[0] = true;
                 return QueryBuilderTreeWalker.Decision.STOP;
             }
             return QueryBuilderTreeWalker.Decision.DESCEND;
-        }, HybridQueryBuilder::neuralKnnFilter);
+        });
         return found[0];
     }
 
@@ -1860,6 +1860,11 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
             return neuralKnnQueryBuilder.getKnnQueryBuilder().getFilter();
         }
         return null;
+    }
+
+    /** Walk the request query with the one hidden-child policy shared by fused reachability and leg-budget guards. */
+    private static void walkFusedRequestQuery(final QueryBuilder query, final QueryBuilderTreeWalker.Visitor visitor) {
+        QueryBuilderTreeWalker.walk(query, visitor, HybridQueryBuilder::neuralKnnFilter);
     }
 
     /**
@@ -1935,12 +1940,12 @@ public final class HybridQueryBuilder extends AbstractQueryBuilder<HybridQueryBu
      */
     static int countFusedLegSearches(final QueryBuilder query) {
         int[] legSearches = new int[1];
-        QueryBuilderTreeWalker.walk(query, (queryBuilder, depth) -> {
+        walkFusedRequestQuery(query, (queryBuilder, depth) -> {
             if (queryBuilder instanceof HybridQueryBuilder hybridQueryBuilder && Objects.nonNull(hybridQueryBuilder.fusion())) {
                 legSearches[0] += hybridQueryBuilder.queries().size();
             }
             return QueryBuilderTreeWalker.Decision.DESCEND;
-        }, HybridQueryBuilder::neuralKnnFilter);
+        });
         return legSearches[0];
     }
 

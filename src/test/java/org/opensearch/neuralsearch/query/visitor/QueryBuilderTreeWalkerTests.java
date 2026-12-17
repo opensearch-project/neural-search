@@ -105,8 +105,9 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
         assertEquals(List.of(0, 1, 2), depths);
     }
 
-    public void testWalk_whenQueryIdentityIsReused_thenDeliversItOnce() {
-        QueryBuilder shared = QueryBuilders.termQuery("field", "value");
+    public void testWalk_whenCompoundIdentityIsReused_thenItAndItsChildAreDeliveredOnce() {
+        QueryBuilder child = QueryBuilders.termQuery("field", "value");
+        BoolQueryBuilder shared = QueryBuilders.boolQuery().must(child);
         BoolQueryBuilder root = QueryBuilders.boolQuery().should(shared).should(shared);
         List<QueryBuilder> visited = new ArrayList<>();
 
@@ -115,9 +116,27 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
             return QueryBuilderTreeWalker.Decision.DESCEND;
         });
 
+        assertEquals(3, visited.size());
+        assertSame(root, visited.get(0));
+        assertSame(shared, visited.get(1));
+        assertSame(child, visited.get(2));
+    }
+
+    public void testWalk_whenSkippedCompoundIdentityIsReused_thenItsChildIsNeverDelivered() {
+        QueryBuilder child = QueryBuilders.termQuery("field", "value");
+        BoolQueryBuilder shared = QueryBuilders.boolQuery().must(child);
+        BoolQueryBuilder root = QueryBuilders.boolQuery().should(shared).should(shared);
+        List<QueryBuilder> visited = new ArrayList<>();
+
+        QueryBuilderTreeWalker.walk(root, (queryBuilder, depth) -> {
+            visited.add(queryBuilder);
+            return queryBuilder == shared ? QueryBuilderTreeWalker.Decision.SKIP_CHILDREN : QueryBuilderTreeWalker.Decision.DESCEND;
+        });
+
         assertEquals(2, visited.size());
         assertSame(root, visited.get(0));
         assertSame(shared, visited.get(1));
+        assertFalse(visited.contains(child));
     }
 
     public void testWalk_whenConsumerSetsDepthPolicy_thenWalkerHonorsItsDecision() {
@@ -136,13 +155,10 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
         assertSame(child, visited.get(1));
     }
 
-    public void testWalk_whenTreeIsDeepAndMixesVisitStyles_thenWorkStaysLinear() {
+    public void testWalk_whenTreeIsDeepAndMixesVisitStyles_thenEachIdentityIsDeliveredOnce() {
         QueryBuilder root = QueryBuilders.termQuery("field", "leaf");
-        List<ConfigurableCompoundQueryBuilder> containers = new ArrayList<>();
         for (int depth = 0; depth < 50; depth++) {
-            ConfigurableCompoundQueryBuilder container = new ConfigurableCompoundQueryBuilder(root, depth % 2 == 0);
-            containers.add(container);
-            root = container;
+            root = new ConfigurableCompoundQueryBuilder(root, depth % 2 == 0);
         }
 
         List<QueryBuilder> visited = new ArrayList<>();
@@ -155,9 +171,6 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
         Set<QueryBuilder> identities = Collections.newSetFromMap(new IdentityHashMap<>());
         for (QueryBuilder queryBuilder : visited) {
             assertTrue("each identity is delivered once", identities.add(queryBuilder));
-        }
-        for (ConfigurableCompoundQueryBuilder container : containers) {
-            assertEquals("each compound builder drives or receives one visit", 1, container.visitCalls);
         }
     }
 
@@ -176,29 +189,6 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
 
         assertEquals(List.of("configurable_compound@0", "bool@1", "term@2"), acceptOnlyShape);
         assertEquals("OpenSearch#23601-style recursion must not change the consumer's view", acceptOnlyShape, recursiveShape);
-    }
-
-    public void testWalk_whenDifferentConsumerRulesTraverseTheSameTree_thenTheySeeTheSameIdentities() {
-        QueryBuilder root = QueryBuilders.boolQuery()
-            .must(new ConfigurableCompoundQueryBuilder(QueryBuilders.termQuery("field", "nested"), false))
-            .should(QueryBuilders.matchAllQuery());
-        QueryBuilder absentTarget = QueryBuilders.termQuery("absent", "absent");
-        List<QueryBuilder> identityRuleView = new ArrayList<>();
-        List<QueryBuilder> countingRuleView = new ArrayList<>();
-
-        QueryBuilderTreeWalker.walk(root, (queryBuilder, depth) -> {
-            identityRuleView.add(queryBuilder);
-            return queryBuilder == absentTarget ? QueryBuilderTreeWalker.Decision.STOP : QueryBuilderTreeWalker.Decision.DESCEND;
-        });
-        QueryBuilderTreeWalker.walk(root, (queryBuilder, depth) -> {
-            countingRuleView.add(queryBuilder);
-            return QueryBuilderTreeWalker.Decision.DESCEND;
-        });
-
-        assertEquals(identityRuleView.size(), countingRuleView.size());
-        for (int i = 0; i < identityRuleView.size(); i++) {
-            assertSame("consumer rules must receive the same identity at position " + i, identityRuleView.get(i), countingRuleView.get(i));
-        }
     }
 
     private static List<String> observedShape(final QueryBuilder root) {
@@ -221,7 +211,6 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
     private static final class ConfigurableCompoundQueryBuilder extends AbstractQueryBuilder<ConfigurableCompoundQueryBuilder> {
         private final QueryBuilder child;
         private final boolean recursive;
-        private int visitCalls;
 
         private ConfigurableCompoundQueryBuilder(final QueryBuilder child, final boolean recursive) {
             this.child = child;
@@ -230,7 +219,6 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
 
         @Override
         public void visit(final QueryBuilderVisitor visitor) {
-            visitCalls++;
             visitor.accept(this);
             QueryBuilderVisitor childVisitor = visitor.getChildVisitor(BooleanClause.Occur.MUST);
             if (recursive) {

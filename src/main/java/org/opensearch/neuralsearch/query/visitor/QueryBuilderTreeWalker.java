@@ -4,12 +4,12 @@
  */
 package org.opensearch.neuralsearch.query.visitor;
 
-import java.util.ArrayDeque;
-import java.util.Deque;
+import java.util.Collections;
 import java.util.IdentityHashMap;
-import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
+import org.apache.lucene.search.BooleanClause;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilderVisitor;
 
@@ -18,8 +18,9 @@ import org.opensearch.index.query.QueryBuilderVisitor;
  * {@link QueryBuilder#visit(QueryBuilderVisitor)}.
  *
  * <p>Some compound builders recursively call {@code child.visit(visitor)}, while others only hand the child to
- * {@link QueryBuilderVisitor#accept(QueryBuilder)}. The walker follows both forms, but delivers each query-builder identity
- * to the consumer once. A consumer decides whether to descend into a node, skip that node's children, or stop the walk.
+ * {@link QueryBuilderVisitor#accept(QueryBuilder)}. The walker enters every accepted child immediately and gives a
+ * recursively continuing builder a no-op child visitor, so both forms deliver the same query-builder identities to the
+ * consumer. Each identity is delivered once, at the depth of the first path that reaches it.
  *
  * <p>An optional {@link HiddenChildResolver} exposes one child that the builder's own {@code visit} does not. It is intended
  * for shapes such as a {@code neural_knn} filter or a query held by {@code wrapper}/{@code template}; it is consulted only
@@ -81,14 +82,13 @@ public final class QueryBuilderTreeWalker {
         if (Objects.isNull(root)) {
             return;
         }
-        new Traversal(visitor, hiddenChildResolver).walk(root);
+        new Traversal(visitor, hiddenChildResolver).enter(root, 0);
     }
 
     private static final class Traversal {
         private final Visitor visitor;
         private final HiddenChildResolver hiddenChildResolver;
-        private final Map<QueryBuilder, Decision> decisions = new IdentityHashMap<>();
-        private final Deque<PendingQuery> pendingQueries = new ArrayDeque<>();
+        private final Set<QueryBuilder> entered = Collections.newSetFromMap(new IdentityHashMap<>());
         private boolean stopped;
 
         private Traversal(final Visitor visitor, final HiddenChildResolver hiddenChildResolver) {
@@ -96,120 +96,66 @@ public final class QueryBuilderTreeWalker {
             this.hiddenChildResolver = hiddenChildResolver;
         }
 
-        private void walk(final QueryBuilder root) {
-            new Frame(0).accept(root);
-            drainPendingQueries();
-        }
-
-        /**
-         * Descend from a child that its parent handed only to {@code accept}. The pending queue delays this until the walker
-         * can tell whether the child immediately starts its own {@code visit}; in that case {@link Frame#getChildVisitor}
-         * cancels the pending entry and the builder-owned recursion continues instead.
-         */
-        private void drainPendingQueries() {
-            if (stopped) {
+        private void enter(final QueryBuilder queryBuilder, final int depth) {
+            if (stopped || Objects.isNull(queryBuilder) || entered.add(queryBuilder) == false) {
                 return;
             }
-            while (stopped == false && pendingQueries.isEmpty() == false) {
-                PendingQuery pending = pendingQueries.pop();
-                if (pending.cancelled) {
-                    continue;
-                }
-                if (pending.frame.pendingQuery == pending) {
-                    pending.frame.pendingQuery = null;
-                }
-                pending.queryBuilder.visit(new Frame(pending.depth));
+
+            Decision decision = Objects.requireNonNull(visitor.visit(queryBuilder, depth), "query tree visitor returned a null decision");
+            if (decision == Decision.STOP) {
+                stopped = true;
+                return;
+            }
+            if (decision == Decision.SKIP_CHILDREN) {
+                return;
+            }
+
+            queryBuilder.visit(new CurrentQueryVisitor(queryBuilder, depth + 1));
+            if (stopped == false) {
+                enter(hiddenChildResolver.resolve(queryBuilder), depth + 1);
             }
         }
 
-        private final class Frame implements QueryBuilderVisitor {
-            private final int depth;
-            private PendingQuery pendingQuery;
-            private boolean skipChildren;
+        /** Drives the current query and hands each exposed child to a visitor that enters it exactly once. */
+        private final class CurrentQueryVisitor implements QueryBuilderVisitor {
+            private final QueryBuilder currentQuery;
+            private final int childDepth;
 
-            private Frame(final int depth) {
+            private CurrentQueryVisitor(final QueryBuilder currentQuery, final int childDepth) {
+                this.currentQuery = currentQuery;
+                this.childDepth = childDepth;
+            }
+
+            @Override
+            public void accept(final QueryBuilder queryBuilder) {
+                // QueryBuilder.visit starts by accepting itself. A builder that directly accepts a child is supported too.
+                if (queryBuilder != currentQuery) {
+                    enter(queryBuilder, childDepth);
+                }
+            }
+
+            @Override
+            public QueryBuilderVisitor getChildVisitor(final BooleanClause.Occur occur) {
+                return new DirectChildVisitor(childDepth);
+            }
+        }
+
+        /** Enters a direct child immediately, then suppresses that child's own continuation after the entry returns. */
+        private final class DirectChildVisitor implements QueryBuilderVisitor {
+            private final int depth;
+
+            private DirectChildVisitor(final int depth) {
                 this.depth = depth;
             }
 
             @Override
             public void accept(final QueryBuilder queryBuilder) {
-                drainPendingQueries();
-                skipChildren = false;
-                if (stopped || Objects.isNull(queryBuilder)) {
-                    skipChildren = true;
-                    return;
-                }
-
-                Decision previousDecision = decisions.get(queryBuilder);
-                if (Objects.nonNull(previousDecision)) {
-                    // A query manually entered from a pending accept() calls accept(this) at the start of its own visit.
-                    // Replay only the traversal decision: the consumer and hidden-child resolver already ran for it.
-                    applyRepeatedDecision(previousDecision);
-                    return;
-                }
-
-                Decision decision = Objects.requireNonNull(
-                    visitor.visit(queryBuilder, depth),
-                    "query tree visitor returned a null decision"
-                );
-                decisions.put(queryBuilder, decision);
-                if (decision == Decision.STOP) {
-                    stopped = true;
-                    skipChildren = true;
-                    return;
-                }
-                if (decision == Decision.SKIP_CHILDREN) {
-                    skipChildren = true;
-                    return;
-                }
-
-                QueryBuilder hiddenChild = hiddenChildResolver.resolve(queryBuilder);
-                if (Objects.nonNull(hiddenChild)) {
-                    new Frame(depth + 1).accept(hiddenChild);
-                    drainPendingQueries();
-                    if (stopped) {
-                        skipChildren = true;
-                        return;
-                    }
-                }
-
-                pendingQuery = new PendingQuery(this, queryBuilder, depth);
-                pendingQueries.push(pendingQuery);
-            }
-
-            private void applyRepeatedDecision(final Decision decision) {
-                if (decision == Decision.STOP) {
-                    stopped = true;
-                    skipChildren = true;
-                } else if (decision == Decision.SKIP_CHILDREN) {
-                    skipChildren = true;
-                }
+                enter(queryBuilder, depth);
             }
 
             @Override
-            public QueryBuilderVisitor getChildVisitor(final org.apache.lucene.search.BooleanClause.Occur occur) {
-                if (Objects.nonNull(pendingQuery)) {
-                    pendingQuery.cancelled = true;
-                    pendingQuery = null;
-                }
-                drainPendingQueries();
-                if (stopped || skipChildren) {
-                    return NO_OP_VISITOR;
-                }
-                return new Frame(depth + 1);
-            }
-        }
-
-        private final class PendingQuery {
-            private final Frame frame;
-            private final QueryBuilder queryBuilder;
-            private final int depth;
-            private boolean cancelled;
-
-            private PendingQuery(final Frame frame, final QueryBuilder queryBuilder, final int depth) {
-                this.frame = frame;
-                this.queryBuilder = queryBuilder;
-                this.depth = depth;
+            public QueryBuilderVisitor getChildVisitor(final BooleanClause.Occur occur) {
+                return NO_OP_VISITOR;
             }
         }
     }
