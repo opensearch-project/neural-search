@@ -24,7 +24,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Seismic] Fix seismic search skipping documents or scoring them with another document's vector on a forward-index cache miss, and returning no hits on OpenSearch 3.11 ([#2130](https://github.com/opensearch-project/neural-search/pull/2130))
 
 ### Infrastructure
-* Bump `org.json:json` from 20231013 to 20261213 to address CVE-2026-59171 ([#2131](https://github.com/opensearch-project/neural-search/pull/2131))
 - Add SPDX license header checker and missing headers ([#1970](https://github.com/opensearch-project/neural-search/pull/1970))
 * Expect the security plugin to refuse a term suggester on a DLS-restricted hybrid request, as it now does since [opensearch-project/security#6840](https://github.com/opensearch-project/security/pull/6840) ([#2125](https://github.com/opensearch-project/neural-search/pull/2125))
 * Fix flaky hybrid collapse collector tests by keeping insertion order when the test index is force-merged ([#2075](https://github.com/opensearch-project/neural-search/issues/2075))
@@ -37,5 +36,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Documentation
 
 ### Maintenance
+* Bump `org.json:json` from 20231013 to 20261213 to address CVE-2026-59171 ([#2134](https://github.com/opensearch-project/neural-search/pull/2134))
 
 ### Refactoring
