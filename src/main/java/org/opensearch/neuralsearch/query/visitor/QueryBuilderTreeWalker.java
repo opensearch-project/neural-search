@@ -96,30 +96,32 @@ public final class QueryBuilderTreeWalker {
             this.hiddenChildResolver = hiddenChildResolver;
         }
 
-        private void enter(final QueryBuilder queryBuilder, final int depth) {
+        private boolean enter(final QueryBuilder queryBuilder, final int depth) {
             if (stopped || Objects.isNull(queryBuilder) || entered.add(queryBuilder) == false) {
-                return;
+                return false;
             }
 
             Decision decision = Objects.requireNonNull(visitor.visit(queryBuilder, depth), "query tree visitor returned a null decision");
             if (decision == Decision.STOP) {
                 stopped = true;
-                return;
+                return false;
             }
             if (decision == Decision.SKIP_CHILDREN) {
-                return;
+                return false;
             }
 
             queryBuilder.visit(new CurrentQueryVisitor(queryBuilder, depth + 1));
             if (stopped == false) {
                 enter(hiddenChildResolver.resolve(queryBuilder), depth + 1);
             }
+            return true;
         }
 
         /** Drives the current query and hands each exposed child to a visitor that enters it exactly once. */
         private final class CurrentQueryVisitor implements QueryBuilderVisitor {
             private final QueryBuilder currentQuery;
             private final int childDepth;
+            private boolean suppressNextChildVisitor;
 
             private CurrentQueryVisitor(final QueryBuilder currentQuery, final int childDepth) {
                 this.currentQuery = currentQuery;
@@ -130,12 +132,16 @@ public final class QueryBuilderTreeWalker {
             public void accept(final QueryBuilder queryBuilder) {
                 // QueryBuilder.visit starts by accepting itself. A builder that directly accepts a child is supported too.
                 if (queryBuilder != currentQuery) {
-                    enter(queryBuilder, childDepth);
+                    suppressNextChildVisitor = enter(queryBuilder, childDepth) == false;
                 }
             }
 
             @Override
             public QueryBuilderVisitor getChildVisitor(final BooleanClause.Occur occur) {
+                if (suppressNextChildVisitor) {
+                    suppressNextChildVisitor = false;
+                    return NO_OP_VISITOR;
+                }
                 return new DirectChildVisitor(childDepth);
             }
         }

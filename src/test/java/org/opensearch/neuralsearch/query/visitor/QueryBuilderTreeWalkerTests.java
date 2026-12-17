@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -22,6 +23,8 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilderVisitor;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardContext;
+import org.opensearch.neuralsearch.query.HybridFusionQueryBuilder;
+import org.opensearch.neuralsearch.query.HybridQueryBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
@@ -137,6 +140,63 @@ public class QueryBuilderTreeWalkerTests extends OpenSearchTestCase {
         assertSame(root, visited.get(0));
         assertSame(shared, visited.get(1));
         assertFalse(visited.contains(child));
+    }
+
+    public void testWalk_whenRootFusionSubstituteDelegatesToSkippedOriginal_thenOriginalLegIsNotDelivered() {
+        QueryBuilder leg = QueryBuilders.termQuery("field", "value");
+        HybridQueryBuilder original = fusedHybrid(leg);
+        HybridFusionQueryBuilder substitute = fusionSubstitute(original);
+        List<QueryBuilder> visited = new ArrayList<>();
+        List<Integer> depths = new ArrayList<>();
+
+        QueryBuilderTreeWalker.walk(substitute, (queryBuilder, depth) -> {
+            visited.add(queryBuilder);
+            depths.add(depth);
+            return queryBuilder == original ? QueryBuilderTreeWalker.Decision.SKIP_CHILDREN : QueryBuilderTreeWalker.Decision.DESCEND;
+        });
+
+        assertEquals(List.of(substitute, original), visited);
+        assertEquals(List.of(0, 1), depths);
+        assertFalse(visited.contains(leg));
+    }
+
+    public void testWalk_whenFusionSubstituteBelowBoostingDelegatesToSkippedOriginal_thenOriginalLegIsNotDelivered() {
+        QueryBuilder leg = QueryBuilders.termQuery("field", "value");
+        HybridQueryBuilder original = fusedHybrid(leg);
+        HybridFusionQueryBuilder substitute = fusionSubstitute(original);
+        QueryBuilder sibling = QueryBuilders.matchAllQuery();
+        QueryBuilder root = QueryBuilders.boostingQuery(substitute, sibling).negativeBoost(0.5f);
+        List<QueryBuilder> visited = new ArrayList<>();
+        List<Integer> depths = new ArrayList<>();
+
+        QueryBuilderTreeWalker.walk(root, (queryBuilder, depth) -> {
+            visited.add(queryBuilder);
+            depths.add(depth);
+            return queryBuilder == original ? QueryBuilderTreeWalker.Decision.SKIP_CHILDREN : QueryBuilderTreeWalker.Decision.DESCEND;
+        });
+
+        assertEquals(List.of(root, substitute, original, sibling), visited);
+        assertEquals(List.of(0, 1, 2, 1), depths);
+        assertFalse(visited.contains(leg));
+    }
+
+    private static HybridQueryBuilder fusedHybrid(final QueryBuilder leg) {
+        HybridQueryBuilder hybrid = new HybridQueryBuilder();
+        hybrid.add(leg);
+        hybrid.fusion(Map.of("window_size", 10));
+        return hybrid;
+    }
+
+    private static HybridFusionQueryBuilder fusionSubstitute(final HybridQueryBuilder original) {
+        return new HybridFusionQueryBuilder(
+            new String[] { "1" },
+            new String[] { "index" },
+            new float[] { 1f },
+            List.of(),
+            List.of(),
+            List.of(),
+            original
+        );
     }
 
     public void testWalk_whenConsumerSetsDepthPolicy_thenWalkerHonorsItsDecision() {
