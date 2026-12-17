@@ -8,7 +8,6 @@ import lombok.NonNull;
 import lombok.Setter;
 import lombok.extern.log4j.Log4j2;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FieldValueHitQueue;
@@ -400,7 +399,8 @@ public class HybridCollapsingTopDocsCollector<T> implements HybridSearchCollecto
                     // low-scoring docs that ascending should keep. Also only for single-key [_score]: with a
                     // [_score, field] tiebreak, a doc tying the evicted score can still win on the field, but
                     // HybridBulkScorer keeps only score > minScore and would drop it in a later window.
-                    if (isSortByScoreDescending && sort.getSort().length == 1) {
+                    // Pruning before the hit threshold would also skip matches that still need to be counted.
+                    if (isSortByScoreDescending && sort.getSort().length == 1 && hitsThresholdChecker.isThresholdReached()) {
                         minScoreThresholds[subQuery] = Math.max(minScoreThresholds[subQuery], evictedScore);
                         compoundQueryScorer.getMinScores()[subQuery] = Math.max(compoundQueryScorer.getMinScores()[subQuery], evictedScore);
                     }
@@ -433,16 +433,13 @@ public class HybridCollapsingTopDocsCollector<T> implements HybridSearchCollecto
             }
 
             /**
-             * Increments the total hit count and checks if the threshold has been reached.
-             * If the threshold is reached, sets the total hits relation to GREATER_THAN_OR_EQUAL_TO
-             * and throws CollectionTerminatedException to stop collection.
+             * The threshold limits hit-count accuracy. Later documents can still win a group.
              */
             private void updateHitCount() {
                 totalHitCount++;
                 hitsThresholdChecker.incrementHitCount();
                 if (hitsThresholdChecker.isThresholdReached()) {
                     setTotalHitsRelation(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO);
-                    throw new CollectionTerminatedException();
                 }
             }
         };
