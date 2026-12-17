@@ -25,6 +25,7 @@ import static org.opensearch.neuralsearch.sparse.common.SparseConstants.QUANTIZA
 public class SparseBinaryDocValuesPassThroughTests extends AbstractSparseTestBase {
 
     private BinaryDocValues mockDelegate;
+    private BinaryDocValues mockFreshDelegate;
     private SegmentInfo mockSegmentInfo;
     private FieldInfo mockFieldInfo;
     private SparseBinaryDocValuesPassThrough sparseBinaryDocValuesPassThrough;
@@ -34,16 +35,23 @@ public class SparseBinaryDocValuesPassThroughTests extends AbstractSparseTestBas
     public void setUp() {
         super.setUp();
         mockDelegate = mock(BinaryDocValues.class);
+        mockFreshDelegate = mock(BinaryDocValues.class);
         mockSegmentInfo = mock(SegmentInfo.class);
         mockFieldInfo = mock(FieldInfo.class);
         when(mockFieldInfo.getAttribute(QUANTIZATION_CEILING_INGEST_FIELD)).thenReturn("5.0");
 
-        sparseBinaryDocValuesPassThrough = new SparseBinaryDocValuesPassThrough(mockDelegate, mockSegmentInfo, mockFieldInfo);
+        sparseBinaryDocValuesPassThrough = new SparseBinaryDocValuesPassThrough(
+            mockDelegate,
+            () -> mockFreshDelegate,
+            mockSegmentInfo,
+            mockFieldInfo
+        );
     }
 
     public void testConstructor_InitializesFieldsCorrectly() {
         SparseBinaryDocValuesPassThrough sparseBinaryDocValuesPassThrough = new SparseBinaryDocValuesPassThrough(
             mockDelegate,
+            () -> mockFreshDelegate,
             mockSegmentInfo,
             mockFieldInfo
         );
@@ -152,5 +160,35 @@ public class SparseBinaryDocValuesPassThroughTests extends AbstractSparseTestBas
         assertNotNull(result);
         verify(mockDelegate, times(1)).advanceExact(docId);
         verify(mockDelegate, times(1)).binaryValue();
+    }
+
+    public void testRead_WhenDocIdIsBeforeCurrentDoc_ThenReadsFromFreshDelegate() throws IOException {
+        BytesRef bytesRef = TestsPrepareUtils.prepareValidSparseVectorBytes();
+        when(mockDelegate.docID()).thenReturn(10);
+        when(mockFreshDelegate.advanceExact(3)).thenReturn(true);
+        when(mockFreshDelegate.binaryValue()).thenReturn(bytesRef);
+        when(mockFreshDelegate.docID()).thenReturn(3);
+
+        SparseVector result = sparseBinaryDocValuesPassThrough.read(3);
+
+        assertNotNull(result);
+        verify(mockDelegate, never()).advanceExact(3);
+        verify(mockDelegate, never()).binaryValue();
+        verify(mockFreshDelegate, times(1)).advanceExact(3);
+        // The fresh iterator replaces the old one for every later call
+        assertEquals(3, sparseBinaryDocValuesPassThrough.docID());
+    }
+
+    public void testRead_WhenDocIdIsCurrentDoc_ThenKeepsDelegate() throws IOException {
+        BytesRef bytesRef = TestsPrepareUtils.prepareValidSparseVectorBytes();
+        when(mockDelegate.docID()).thenReturn(7);
+        when(mockDelegate.advanceExact(7)).thenReturn(true);
+        when(mockDelegate.binaryValue()).thenReturn(bytesRef);
+
+        SparseVector result = sparseBinaryDocValuesPassThrough.read(7);
+
+        assertNotNull(result);
+        verify(mockDelegate, times(1)).advanceExact(7);
+        verify(mockFreshDelegate, never()).advanceExact(7);
     }
 }

@@ -449,6 +449,27 @@ public class TestUtils {
         );
     }
 
+    /**
+     * Lucene explains a scored term clause as {@code "weight(<field>:<term> in <doc>) [<similarity>], result of:"}, where
+     * {@code <doc>} is the matching document's id within its segment, not within its shard or index. That id is whatever
+     * position the document happens to hold in the segment it landed in, so a background merge that packs two documents of
+     * one shard into a single segment moves the later one off 0. Tests match the shape of the message and the term, not the
+     * doc id, so segment layout does not fail them.
+     */
+    private static final Pattern TERM_WEIGHT_EXPLANATION = Pattern.compile("weight\\((.+) in \\d+\\) \\[\\w+\\], result of:");
+
+    /**
+     * Asserts that {@code description} is Lucene's explanation of a scored match on {@code expectedTerm} (given as
+     * {@code "<field>:<term>"}), whichever segment-local doc id the matching document happens to have.
+     */
+    public static void assertTermWeightExplanation(final String expectedTerm, final Object description) {
+        Matcher matcher = description instanceof String ? TERM_WEIGHT_EXPLANATION.matcher((String) description) : null;
+        assertTrue(
+            String.format(Locale.ROOT, "expected a term weight explanation for [%s] but was [%s]", expectedTerm, description),
+            matcher != null && matcher.matches() && matcher.group(1).equals(expectedTerm)
+        );
+    }
+
     public static void initializeEventStatsManager() {
         NeuralSearchSettingsAccessor settingsAccessor = mock(NeuralSearchSettingsAccessor.class);
         EventStatsManager.instance().reset();

@@ -127,6 +127,27 @@ public class HybridQueryScorerPathsIT extends BaseNeuralSearchIT {
         assertTrue(getDocumentIds(searchResponseAsMap).stream().allMatch(docId -> matchesHybridQuery(docId, NESTED_DOC_COUNT)));
     }
 
+    @SneakyThrows
+    public void testHybridQuery_whenInsideNestedQueryInsideBoolAndSubQueryIsTwoPhase_thenAllMatchingParentsReturned() {
+        initializeNestedIndexIfNotExist();
+
+        // the hybrid query is not the top level query here, so normalization does not apply: with a normalization
+        // pipeline, bool > nested > hybrid scores exactly like bool > nested > bool.should of the same sub-queries
+        // without one. The assertions are on the scorer's iteration, which decides the matching parents
+        String query = String.format(
+            Locale.ROOT,
+            "{ \"query\": { \"bool\": { \"must\": [ { \"nested\": { \"path\": \"%s\", \"query\": %s } },"
+                + " { \"match_all\": {} } ] } } }",
+            NESTED_PATH,
+            hybridQueryWithTwoPhaseSubQuery(NESTED_PATH + "." + TITLE_FIELD, NESTED_PATH + "." + BODY_FIELD)
+        );
+        Map<String, Object> searchResponseAsMap = searchWithRawQuery(TEST_NESTED_INDEX, query, 10, null);
+
+        assertEquals(MATCHING_NESTED_DOC_COUNT, totalHitsValue(searchResponseAsMap));
+        assertEquals(RELATION_EQUAL_TO, getTotalHits(searchResponseAsMap).get("relation"));
+        assertTrue(getDocumentIds(searchResponseAsMap).stream().allMatch(docId -> matchesHybridQuery(docId, NESTED_DOC_COUNT)));
+    }
+
     /**
      * Hybrid of a bool sub-query with a partial minimum_should_match, which contributes the two-phase
      * iterator, and a plain match sub-query.

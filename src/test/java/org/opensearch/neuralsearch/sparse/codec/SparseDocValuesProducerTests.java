@@ -19,10 +19,13 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.opensearch.neuralsearch.sparse.AbstractSparseTestBase;
 import org.opensearch.neuralsearch.sparse.TestsPrepareUtils;
+import org.opensearch.neuralsearch.sparse.data.SparseVector;
 
 import java.io.IOException;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -83,6 +86,25 @@ public class SparseDocValuesProducerTests extends AbstractSparseTestBase {
         SparseBinaryDocValuesPassThrough passThrough = (SparseBinaryDocValuesPassThrough) result;
         assertEquals(segmentReadState.segmentInfo, passThrough.getSegmentInfo());
         verify(mockDelegate).getBinary(fieldInfo);
+    }
+
+    public void testGetBinary_whenReadGoesBackward_thenReopensFromDelegate() throws IOException {
+        // Setup
+        BinaryDocValues positioned = mock(BinaryDocValues.class);
+        BinaryDocValues fresh = mock(BinaryDocValues.class);
+        when(positioned.docID()).thenReturn(10);
+        when(fresh.advanceExact(3)).thenReturn(false);
+        when(mockDelegate.getBinary(fieldInfo)).thenReturn(positioned, fresh);
+
+        // Execute
+        SparseBinaryDocValuesPassThrough passThrough = (SparseBinaryDocValuesPassThrough) producer.getBinary(fieldInfo);
+        SparseVector result = passThrough.read(3);
+
+        // Verify
+        assertNull(result);
+        verify(mockDelegate, times(2)).getBinary(fieldInfo);
+        verify(positioned, never()).advanceExact(3);
+        verify(fresh).advanceExact(3);
     }
 
     public void testGetSorted() throws IOException {
