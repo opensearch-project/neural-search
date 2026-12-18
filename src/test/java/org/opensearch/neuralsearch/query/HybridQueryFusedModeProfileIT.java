@@ -274,6 +274,34 @@ public class HybridQueryFusedModeProfileIT extends BaseNeuralSearchIT {
     }
 
     /**
+     * A fused hybrid below a {@code bool} owns its nested fused leg through a separate leg search. The outer request must
+     * therefore number the outer hybrid and its fused sibling contiguously, without assigning the nested leg an outer
+     * {@code hybrid_N} slot.
+     */
+    @SneakyThrows
+    public void testProfiledNestedFusedHybridBelowBool_thenOuterSiblingGetsTheNextLabel() {
+        ensureDataset(INDEX, 1);
+        String inner = fusedHybrid(knnLeg(), termLeg());
+        String outer = fusedHybrid(inner, termLeg());
+        String sibling = fusedHybrid(knnLeg(), termLeg());
+        String bool = "{\"bool\":{\"must\":[" + outer + "],\"should\":[" + sibling + "]}}";
+
+        Map<String, List<String>> nodeTypes = queryNodeTypes(search(INDEX, profiled(bool)));
+        Set<String> keys = nodeTypes.keySet();
+
+        assertTrue("the outer hybrid keeps the first request-level label: " + keys, keys.contains("[coordinator][fused:hybrid_0]"));
+        assertTrue("the sibling gets the next request-level label: " + keys, keys.contains("[coordinator][fused:hybrid_1]"));
+        assertTrue(
+            "the nested hybrid is still profiled inside the outer hybrid's leg: " + keys,
+            keys.stream().anyMatch(key -> key.contains("[fused:hybrid_0.leg_0][fused:hybrid_0]"))
+        );
+        assertFalse(
+            "the nested hybrid must not consume a request-level label: " + keys,
+            keys.stream().anyMatch(key -> key.contains("[fused:hybrid_2"))
+        );
+    }
+
+    /**
      * A classic (non-fused) hybrid runs its legs on the shards, so its own entry already names them and there is nothing
      * to merge. Nothing may be attached: a label here would claim a leg entry that never existed.
      */

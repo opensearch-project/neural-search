@@ -1132,6 +1132,37 @@ public class HybridQuerySearchRequestFilterTests extends OpenSearchQueryTestCase
     }
 
     /**
+     * A recursively visiting {@code bool} must not carry the outer walk into a fused hybrid's legs. The sibling follows the
+     * outer hybrid immediately in the outer request's numbering; the inner hybrid is owned by its leg sub-search.
+     */
+    @SuppressWarnings("unchecked")
+    public void testApply_whenNestedFusedHybridIsBelowBool_thenItsChildrenAreSkippedAndSiblingGetsNextLabel() {
+        HybridQueryBuilder inner = fusedHybrid();
+        HybridQueryBuilder outer = new HybridQueryBuilder();
+        outer.add(inner);
+        outer.add(new MatchAllQueryBuilder());
+        outer.fusion(Map.of("window_size", 10));
+        HybridQueryBuilder sibling = fusedHybrid();
+
+        SearchRequest searchRequest = new SearchRequest("test_index");
+        searchRequest.source(new SearchSourceBuilder().query(new BoolQueryBuilder().must(outer).should(sibling)).profile(true));
+
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        ActionListener<ActionResponse> proceeded = proceedListener(searchRequest, listener);
+
+        assertNotNull(outer.legProfileConsumer());
+        assertNull("the outer walk skips hybrids owned by a leg sub-search", inner.legProfileConsumer());
+        assertNotNull(sibling.legProfileConsumer());
+
+        outer.legProfileConsumer().accept(0, Map.of(SHARD_KEY, legProfile()));
+        sibling.legProfileConsumer().accept(0, Map.of(SHARD_KEY, legProfile()));
+        assertEquals(
+            Set.of(SHARD_KEY + "[fused:hybrid_0.leg_0]", SHARD_KEY + "[fused:hybrid_1.leg_0]"),
+            merge(proceeded, listener, responseWithoutProfile()).getProfileResults().keySet()
+        );
+    }
+
+    /**
      * A classic hybrid is walked through rather than stopped at, since it fans nothing out. This pins only the walk, which runs
      * before the rewrite: the rewrite then refuses a fused hybrid nested in a classic one.
      */
