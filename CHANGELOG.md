@@ -38,5 +38,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Documentation
 
 ### Maintenance
+* Bump `org.json:json` from 20231013 to 20261213 to address CVE-2026-59171 ([#2134](https://github.com/opensearch-project/neural-search/pull/2134))
 
 ### Refactoring
