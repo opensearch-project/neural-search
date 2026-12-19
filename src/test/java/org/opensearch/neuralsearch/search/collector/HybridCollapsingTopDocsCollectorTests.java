@@ -23,6 +23,7 @@ import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.grouping.CollapseTopFieldDocs;
 import org.apache.lucene.store.Directory;
@@ -1095,10 +1096,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
         directory.close();
     }
 
-    /**
-     * Test that minScores on HybridSubQueryScorer are updated when groups are evicted (sort by score).
-     */
-    public void testCollapse_whenGroupsEvictedSortByScore_thenMinScoresUpdated() throws IOException {
+    public void testCollapse_whenGroupsEvictedBeforeHitsThreshold_thenMinScoresNotPropagated() throws IOException {
         Directory directory = newDirectory();
         IndexWriter writer = new IndexWriter(directory, orderPreservingIndexWriterConfig());
 
@@ -1141,8 +1139,9 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             leafCollector.collect(i);
         }
 
-        // After 10 groups with numHits=5, minScores should have been updated from evictions
-        assertTrue("minScores should be > 0 after evictions", hybridScorer.getMinScores()[0] > 0.0f);
+        // The bulk scorer must still visit every match while the hit count is exact.
+        assertEquals(0.0f, hybridScorer.getMinScores()[0], 0.0f);
+        assertEquals(TotalHits.Relation.EQUAL_TO, collector.topDocs().get(0).totalHits.relation());
 
         reader.close();
         writer.close();
@@ -1368,7 +1367,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             numHits,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(numHits)
         );
 
         Weight weight = mock(Weight.class);
@@ -1429,7 +1428,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             2,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(2)
         );
 
         Weight weight = mock(Weight.class);
@@ -1479,7 +1478,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             2,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(2)
         );
 
         Weight weight = mock(Weight.class);
@@ -1501,6 +1500,11 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
 
         // Propagation is still wanted for descending sort
         assertTrue("minScores should be raised for descending sort", hybridScorer.getMinScores()[0] > 0.0f);
+        CollapseTopFieldDocs result = collector.topDocs().get(0);
+        assertEquals(4, collector.getTotalHits());
+        assertEquals(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO, result.totalHits.relation());
+        assertEquals(3, result.scoreDocs[0].doc);
+        assertEquals(2, result.scoreDocs[1].doc);
 
         reader.close();
         writer.close();
@@ -1528,7 +1532,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             2,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(2)
         );
 
         Weight weight = mock(Weight.class);
@@ -1587,7 +1591,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             topNGroups,
-            new HitsThresholdChecker(Integer.MAX_VALUE)
+            new HitsThresholdChecker(topNGroups)
         );
 
         IndexSearcher searcher = new IndexSearcher(reader);
