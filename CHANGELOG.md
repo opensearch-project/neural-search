@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Enhancements
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
+* [Seismic] Allocate the merge's doc ID mapping arrays once per clustering batch instead of once per term, #2120 ([#2121](https://github.com/opensearch-project/neural-search/pull/2121))
 
 ### Bug Fixes
 * [Hybrid Query] Keep fused-hybrid profile labels contiguous when an outer fused hybrid is nested below a compound query ([#2132](https://github.com/opensearch-project/neural-search/pull/2132))

@@ -90,11 +90,18 @@ public class BatchClusteringTask implements Supplier<List<Pair<BytesRef, Posting
         if (maxDocs == 0) {
             return postingClusters;
         }
+        // Allocated once per task rather than per term; each term clears the slots the previous term wrote
+        int[] newIdToFieldProducerIndex = new int[maxDocs];
+        int[] newIdToOldId = new int[maxDocs];
+        List<DocWeight> docWeights = List.of();
         try {
             for (BytesRef term : this.terms) {
-                int[] newIdToFieldProducerIndex = new int[maxDocs];
-                int[] newIdToOldId = new int[maxDocs];
-                List<DocWeight> docWeights = mergeHelper.getMergedPostingForATerm(
+                // docWeights lists every slot getMergedPostingForATerm wrote, so this term starts from zeroed arrays
+                for (DocWeight docWeight : docWeights) {
+                    newIdToFieldProducerIndex[docWeight.getDocID()] = 0;
+                    newIdToOldId[docWeight.getDocID()] = 0;
+                }
+                docWeights = mergeHelper.getMergedPostingForATerm(
                     this.mergeStateFacade,
                     term,
                     this.fieldInfo,
