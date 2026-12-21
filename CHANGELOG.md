@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Features
 
 ### Enhancements
-* [Seismic] Reduce per-document allocations during sparse search and preserve document ID order beyond 2^24 ([#2120](https://github.com/opensearch-project/neural-search/issues/2120))
+* [Seismic] Reduce per-document allocations during sparse search and preserve document ID order beyond 2^24 ([#2141](https://github.com/opensearch-project/neural-search/pull/2141))
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
 
 ### Bug Fixes
