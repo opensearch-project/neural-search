@@ -139,6 +139,38 @@ public class SeismicBaseScorerTests extends AbstractSparseTestBase {
         verify(vectorReader, times(3)).read(anyInt());
     }
 
+    public void testSearchUpfront_smallerResultHeapKeepsPruningCandidates() throws IOException {
+        init();
+        prepareClusterAndItsDocs(vectorReader, testScorer.queryDenseVector, cluster, 1, 30, 2, 20, 3, 10);
+
+        List<Pair<Integer, Integer>> results = testScorer.searchUpfront(1);
+
+        assertEquals(List.of(Pair.of(1, 30)), results);
+        List<Pair<Integer, Integer>> pruning = testScorer.scoreHeap.toOrderedList();
+        assertEquals(List.of(Pair.of(1, 30), Pair.of(2, 20), Pair.of(3, 10)), pruning);
+        assertSame(pruning.getFirst(), results.getFirst());
+    }
+
+    public void testSearchUpfront_largerResultHeapKeepsLowerScores() throws IOException {
+        when(cluster.getDisi()).thenReturn(constructDocWeightIterator(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13));
+        testScorer = new TestSeismicScorer(
+            leafReader,
+            FIELD_NAME,
+            sparseQueryContext,
+            14,
+            createVector(1, 1),
+            docId -> createVector(1, 14 - docId),
+            acceptedDocs
+        );
+
+        // Document 11 only qualifies for the result heap. Document 13 is below both thresholds.
+        List<Pair<Integer, Integer>> results = testScorer.searchUpfront(12);
+
+        assertEquals(12, results.size());
+        assertEquals(Pair.of(11, 3), results.getLast());
+        assertEquals(Pair.of(9, 5), testScorer.scoreHeap.peek());
+    }
+
     public void testSearchUpfront_acceptedDocsIsNull() throws IOException {
         testScorer = new TestSeismicScorer(leafReader, FIELD_NAME, sparseQueryContext, MAX_DOC_COUNT, queryVector, vectorReader, null);
         // Call searchUpfront
@@ -222,6 +254,15 @@ public class SeismicBaseScorerTests extends AbstractSparseTestBase {
         assertEquals(5, orderedList.get(2).getLeft().intValue());
 
         assertEquals(20, heapWrapper.peek().getRight().intValue());
+    }
+
+    public void testHeapWrapper_ordersAdjacentDocIdsBeyondFloatPrecision() {
+        SeismicBaseScorer.HeapWrapper heap = new SeismicBaseScorer.HeapWrapper(2);
+        int docId = 1 << 24;
+        heap.add(Pair.of(docId + 1, 10));
+        heap.add(Pair.of(docId, 20));
+
+        assertEquals(List.of(Pair.of(docId, 20), Pair.of(docId + 1, 10)), heap.toOrderedList());
     }
 
     public void testSingleScorer_basic() throws IOException {
