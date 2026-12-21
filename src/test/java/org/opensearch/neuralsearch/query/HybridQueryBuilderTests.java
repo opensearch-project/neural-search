@@ -2239,8 +2239,10 @@ public class HybridQueryBuilderTests extends OpenSearchQueryTestCase {
         assertNotNull("both radial legs filled the window, so the count round is issued", countRequest.get());
         List<QueryBuilder> disjunction = ((BoolQueryBuilder) countRequest.get().source().query()).should();
         assertSame("the count carries the radial knn leg the fan-out ran", legSearches.get(0).source().query(), disjunction.get(0));
+        assertEquals("knn", disjunction.get(0).getName());
         assertEquals("sized at the window", Integer.valueOf(4), KnnQueryTestFixtures.size(disjunction.get(0)));
         assertSame("and the radial neural leg, resolved", legSearches.get(1).source().query(), disjunction.get(1));
+        assertTrue(disjunction.get(1) instanceof NeuralKNNQueryBuilder);
         assertEquals("sized at the window too", Integer.valueOf(4), KnnQueryTestFixtures.size(disjunction.get(1)));
     }
 
