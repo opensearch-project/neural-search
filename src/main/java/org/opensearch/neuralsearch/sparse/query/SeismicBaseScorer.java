@@ -119,8 +119,12 @@ public abstract class SeismicBaseScorer extends Scorer {
                     continue;
                 }
                 int score = doc.dotProduct(queryDenseVector);
-                scoreHeap.add(Pair.of(docId, score));
-                resultHeap.add(Pair.of(docId, score));
+                // The pruning and result heaps can have different limits. Skip allocation only if both reject the score.
+                if (scoreHeap.isCompetitive(score) || resultHeap.isCompetitive(score)) {
+                    Pair<Integer, Integer> candidate = Pair.of(docId, score);
+                    scoreHeap.add(candidate);
+                    resultHeap.add(candidate);
+                }
             }
         }
         return resultHeap.toOrderedList();
@@ -146,11 +150,15 @@ public abstract class SeismicBaseScorer extends Scorer {
             return heap.size() == this.k;
         }
 
+        private boolean isCompetitive(int score) {
+            return score > heapThreshold;
+        }
+
         /**
          * Adds pair to heap if score exceeds threshold, maintaining size limit.
          */
         public void add(Pair<Integer, Integer> pair) {
-            if (pair.getRight() > heapThreshold) {
+            if (isCompetitive(pair.getRight())) {
                 heap.add(pair);
                 if (heap.size() > k) {
                     heap.poll();
@@ -165,7 +173,7 @@ public abstract class SeismicBaseScorer extends Scorer {
          */
         public List<Pair<Integer, Integer>> toOrderedList() {
             List<Pair<Integer, Integer>> list = new ArrayList<>(heap);
-            list.sort((a, b) -> Float.compare(a.getLeft(), b.getLeft()));
+            list.sort(Comparator.comparingInt(Pair::getLeft));
             return list;
         }
 
