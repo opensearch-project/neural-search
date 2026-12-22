@@ -33,6 +33,7 @@ import static org.opensearch.neuralsearch.util.TestUtils.RELATION_EQUAL_TO;
 import static org.opensearch.neuralsearch.util.TestUtils.TEST_DIMENSION;
 import static org.opensearch.neuralsearch.util.TestUtils.TEST_SPACE_TYPE;
 import static org.opensearch.neuralsearch.util.TestUtils.assertKnnWithinTopDocsExplanation;
+import static org.opensearch.neuralsearch.util.TestUtils.assertTermWeightExplanation;
 import static org.opensearch.neuralsearch.util.TestUtils.createRandomVector;
 import static org.opensearch.neuralsearch.util.TestUtils.getMaxScore;
 import static org.opensearch.neuralsearch.util.AggregationsTestUtils.getNestedHits;
@@ -351,7 +352,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         assertEquals(1, getListOfValues(doc2SubQuery1, "details").size());
 
         Map<String, Object> doc2Weight = getListOfValues(doc2SubQuery1, "details").get(0);
-        assertEquals("weight(test-text-field-1:place in 0) [PerFieldSimilarity], result of:", doc2Weight.get("description"));
+        assertTermWeightExplanation("test-text-field-1:place", doc2Weight.get("description"));
         assertEquals(0.343f, (double) doc2Weight.get("value"), DELTA_FOR_SCORE_ASSERTION);
         assertEquals(1, getListOfValues(doc2Weight, "details").size());
 
@@ -380,7 +381,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
 
         Map<String, Object> doc1SubQuery0 = subQueriesDoc1.get(0);
         assertEquals(0.13f, (double) doc1SubQuery0.get("value"), DELTA_FOR_SCORE_ASSERTION);
-        assertEquals("weight(test-text-field-1:hello in 0) [PerFieldSimilarity], result of:", doc1SubQuery0.get("description"));
+        assertTermWeightExplanation("test-text-field-1:hello", doc1SubQuery0.get("description"));
         assertEquals(1, getListOfValues(doc1SubQuery0, "details").size());
 
         Map<String, Object> doc1Score = getListOfValues(doc1SubQuery0, "details").get(0);
@@ -414,7 +415,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         assertEquals(1, getListOfValues(doc3SubQuery1, "details").size());
 
         Map<String, Object> doc3Weight = getListOfValues(doc3SubQuery1, "details").get(0);
-        assertEquals("weight(test-text-field-1:welcome in 0) [PerFieldSimilarity], result of:", doc3Weight.get("description"));
+        assertTermWeightExplanation("test-text-field-1:welcome", doc3Weight.get("description"));
         assertEquals(0.291f, (double) doc3Weight.get("value"), DELTA_FOR_SCORE_ASSERTION);
         assertEquals(1, getListOfValues(doc3Weight, "details").size());
 
@@ -1040,7 +1041,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
         assertEquals(1, ((List) hit1DetailsForHit1.get("details")).size());
 
         Map<String, Object> explanationsHit1 = getListOfValues(hit1DetailsForHit1, "details").get(0);
-        assertEquals("weight(test-text-field-1:hello in 0) [PerFieldSimilarity], result of:", explanationsHit1.get("description"));
+        assertTermWeightExplanation("test-text-field-1:hello", explanationsHit1.get("description"));
         assertTrue((double) explanationsHit1.get("value") > 0.5f);
         assertEquals(1, ((List) explanationsHit1.get("details")).size());
 
@@ -1193,7 +1194,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
 
             Map<String, Object> explanationsHit2 = getListOfValues(hit1DetailsForHit2, "details").get(0);
             assertEquals(0.13f, (double) explanationsHit2.get("value"), DELTA_FOR_SCORE_ASSERTION);
-            assertEquals("weight(test-text-field-1:hello in 0) [PerFieldSimilarity], result of:", explanationsHit2.get("description"));
+            assertTermWeightExplanation("test-text-field-1:hello", explanationsHit2.get("description"));
             assertEquals(1, getListOfValues(explanationsHit2, "details").size());
 
             Map<String, Object> explanationsHit2Details = getListOfValues(explanationsHit2, "details").get(0);
@@ -1224,7 +1225,7 @@ public class HybridQueryExplainIT extends BaseNeuralSearchIT {
 
             Map<String, Object> explanationsHit3 = getListOfValues(hit1DetailsForHit3, "details").get(0);
             assertEquals(0.13f, (double) explanationsHit3.get("value"), DELTA_FOR_SCORE_ASSERTION);
-            assertEquals("weight(test-text-field-1:welcome in 0) [PerFieldSimilarity], result of:", explanationsHit3.get("description"));
+            assertTermWeightExplanation("test-text-field-1:welcome", explanationsHit3.get("description"));
             assertEquals(1, getListOfValues(explanationsHit3, "details").size());
 
             Map<String, Object> explanationsHit3Details = getListOfValues(explanationsHit3, "details").get(0);

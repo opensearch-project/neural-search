@@ -31,6 +31,7 @@ import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.neuralsearch.BaseNeuralSearchIT;
 import static org.opensearch.neuralsearch.util.AggregationsTestUtils.getNestedHits;
 import static org.opensearch.neuralsearch.util.TestUtils.assertHitResultsFromQueryWhenSortIsEnabled;
+import static org.opensearch.neuralsearch.util.TestUtils.assertTermWeightExplanation;
 import static org.opensearch.neuralsearch.util.TestUtils.DEFAULT_NORMALIZATION_METHOD;
 import static org.opensearch.neuralsearch.util.TestUtils.DEFAULT_COMBINATION_METHOD;
 import org.opensearch.search.sort.SortOrder;
@@ -1107,7 +1108,7 @@ public class HybridQuerySortIT extends BaseNeuralSearchIT {
         assertEquals(1, hit1DetailsForHit1Details.size());
 
         Map<String, Object> hit1DetailsForHit1DetailsForHit1 = hit1DetailsForHit1Details.get(0);
-        assertEquals("weight(name:mission in 0) [PerFieldSimilarity], result of:", hit1DetailsForHit1DetailsForHit1.get("description"));
+        assertTermWeightExplanation("name:mission", hit1DetailsForHit1DetailsForHit1.get("description"));
         assertTrue((double) hit1DetailsForHit1DetailsForHit1.get("value") > 0.0f);
         assertEquals(1, getListOfValues(hit1DetailsForHit1DetailsForHit1, "details").size());
 
@@ -1147,7 +1148,7 @@ public class HybridQuerySortIT extends BaseNeuralSearchIT {
         assertEquals(1, hit1DetailsForHit4Details.size());
 
         Map<String, Object> hit1DetailsForHit1DetailsForHit4 = hit1DetailsForHit4Details.get(0);
-        assertEquals("weight(name:part in 0) [PerFieldSimilarity], result of:", hit1DetailsForHit1DetailsForHit4.get("description"));
+        assertTermWeightExplanation("name:part", hit1DetailsForHit1DetailsForHit4.get("description"));
         assertTrue((double) hit1DetailsForHit1DetailsForHit4.get("value") > 0.0f);
         assertEquals(1, getListOfValues(hit1DetailsForHit1DetailsForHit4, "details").size());
 
@@ -1176,7 +1177,7 @@ public class HybridQuerySortIT extends BaseNeuralSearchIT {
         assertEquals(1, hit1DetailsForHit6Details.size());
 
         Map<String, Object> hit1DetailsForHit1DetailsForHit6 = hit1DetailsForHit6Details.get(0);
-        assertEquals("weight(name:part in 0) [PerFieldSimilarity], result of:", hit1DetailsForHit1DetailsForHit4.get("description"));
+        assertTermWeightExplanation("name:part", hit1DetailsForHit1DetailsForHit4.get("description"));
         assertTrue((double) hit1DetailsForHit1DetailsForHit6.get("value") > 0.0f);
         assertEquals(0, getListOfValues(hit1DetailsForHit1DetailsForHit6, "details").size());
     }
