@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
 
 ### Bug Fixes
+* [Hybrid Query] Fix cached single-shard `size: 0` hybrid requests with `pagination_depth` failing during score normalization
 * [Hybrid Query] Keep fused-hybrid profile labels contiguous when an outer fused hybrid is nested below a compound query ([#2132](https://github.com/opensearch-project/neural-search/pull/2132))
 * [Text Chunking] Fix `fixed_char_length` splitting surrogate pairs (e.g. CJK Extension B characters and emoji) at chunk boundaries; `char_limit` now counts code points ([#2061](https://github.com/opensearch-project/neural-search/pull/2061))
 * [Hybrid Query] Fix fused mode merging two documents that share an `_id` on different shards of one index under custom routing: fusion now keys each document by its shard as well, and round 2 scores each document only on its own shard, so both come back with their own scores and a page past the ranked documents drops the one that was not ranked, #1952 ([#2118](https://github.com/opensearch-project/neural-search/pull/2118))

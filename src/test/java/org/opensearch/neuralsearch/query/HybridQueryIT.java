@@ -42,6 +42,7 @@ import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.neuralsearch.BaseNeuralSearchIT;
+import org.opensearch.search.aggregations.AggregationBuilders;
 
 import com.google.common.primitives.Floats;
 
@@ -532,6 +533,64 @@ public class HybridQueryIT extends BaseNeuralSearchIT {
         assertEquals(firstQueryHitCount, totalSecondQuery.get("value"));
         assertNotNull(totalSecondQuery.get("relation"));
         assertEquals(RELATION_EQUAL_TO, totalSecondQuery.get("relation"));
+    }
+
+    @SneakyThrows
+    public void testRequestCache_whenOneShardSizeZeroAndPaginationDepth_thenCachedRepeatIsSuccessful() {
+        initializeIndexIfNotExist(TEST_INDEX_WITH_KEYWORDS_ONE_SHARD);
+        createSearchPipelineWithResultsPostProcessor(SEARCH_PIPELINE);
+
+        HybridQueryBuilder hybridQueryBuilder = new HybridQueryBuilder().paginationDepth(600);
+        hybridQueryBuilder.add(QueryBuilders.matchQuery(KEYWORD_FIELD_1, KEYWORD_FIELD_2_VALUE));
+        hybridQueryBuilder.add(QueryBuilders.rangeQuery(INTEGER_FIELD_PRICE).gte(10).lte(1000));
+        List<Object> aggregations = List.of(AggregationBuilders.terms("keywords").field(KEYWORD_FIELD_1));
+        Map<String, String> requestParams = Map.of("search_pipeline", SEARCH_PIPELINE);
+
+        Request clearCache = new Request("POST", "/" + TEST_INDEX_WITH_KEYWORDS_ONE_SHARD + "/_cache/clear");
+        clearCache.addParameter("request", "true");
+        Response clearCacheResponse = client().performRequest(clearCache);
+        assertEquals(RestStatus.OK, RestStatus.fromCode(clearCacheResponse.getStatusLine().getStatusCode()));
+
+        Map<String, Object> first = search(
+            TEST_INDEX_WITH_KEYWORDS_ONE_SHARD,
+            hybridQueryBuilder,
+            null,
+            0,
+            requestParams,
+            aggregations,
+            null
+        );
+        long hitsAfterFirst = requestCacheHitCount(TEST_INDEX_WITH_KEYWORDS_ONE_SHARD);
+        Map<String, Object> second = search(
+            TEST_INDEX_WITH_KEYWORDS_ONE_SHARD,
+            hybridQueryBuilder,
+            null,
+            0,
+            requestParams,
+            aggregations,
+            null
+        );
+        long hitsAfterSecond = requestCacheHitCount(TEST_INDEX_WITH_KEYWORDS_ONE_SHARD);
+
+        assertEquals(0, getHitCount(first));
+        assertEquals(0, getHitCount(second));
+        assertEquals(first.get("aggregations"), second.get("aggregations"));
+        assertTrue("the identical repeat must be served from the default request cache", hitsAfterSecond > hitsAfterFirst);
+    }
+
+    @SneakyThrows
+    @SuppressWarnings("unchecked")
+    private long requestCacheHitCount(final String index) {
+        Response response = client().performRequest(new Request("GET", "/" + index + "/_stats/request_cache"));
+        Map<String, Object> stats = XContentHelper.convertToMap(
+            XContentType.JSON.xContent(),
+            EntityUtils.toString(response.getEntity()),
+            false
+        );
+        Map<String, Object> indices = (Map<String, Object>) stats.get("indices");
+        Map<String, Object> total = (Map<String, Object>) ((Map<String, Object>) indices.get(index)).get("total");
+        Map<String, Object> cache = (Map<String, Object>) total.get("request_cache");
+        return ((Number) cache.get("hit_count")).longValue();
     }
 
     @SneakyThrows

@@ -298,6 +298,61 @@ public class NormalizationProcessorWorkflowTests extends OpenSearchTestCase {
         TestUtils.assertFetchResultScores(fetchSearchResult, 4);
     }
 
+    public void testFetchResults_whenSizeIsZeroAndRequestCacheUsesDefault_thenLeaveFetchHitsEmpty() {
+        NormalizationProcessorWorkflow normalizationProcessorWorkflow = new NormalizationProcessorWorkflow(
+            new ScoreNormalizer(),
+            new ScoreCombiner()
+        );
+
+        QuerySearchResult querySearchResult = new QuerySearchResult();
+        querySearchResult.topDocs(
+            new TopDocsAndMaxScore(
+                new TopDocs(
+                    new TotalHits(4, TotalHits.Relation.EQUAL_TO),
+                    new ScoreDoc[] {
+                        createStartStopElementForHybridSearchResults(0),
+                        createDelimiterElementForHybridSearchResults(0),
+                        new ScoreDoc(0, 0.5f),
+                        new ScoreDoc(2, 0.3f),
+                        new ScoreDoc(4, 0.25f),
+                        new ScoreDoc(10, 0.2f),
+                        createStartStopElementForHybridSearchResults(0) }
+                ),
+                0.5f
+            ),
+            null
+        );
+        querySearchResult.setSearchShardTarget(new SearchShardTarget("node", new ShardId("index", "uuid", 0), null, OriginalIndices.NONE));
+        querySearchResult.setShardIndex(0);
+        ShardSearchRequest shardSearchRequest = mock(ShardSearchRequest.class);
+        when(shardSearchRequest.requestCache()).thenReturn(null);
+        querySearchResult.setShardSearchRequest(shardSearchRequest);
+        List<QuerySearchResult> querySearchResults = new ArrayList<>(List.of(querySearchResult));
+
+        FetchSearchResult fetchSearchResult = new FetchSearchResult();
+        fetchSearchResult.hits(new SearchHits(new SearchHit[0], new TotalHits(4, TotalHits.Relation.EQUAL_TO), 0.0f));
+
+        SearchSourceBuilder source = new SearchSourceBuilder().from(0).size(0);
+        SearchRequest searchRequest = mock(SearchRequest.class);
+        when(searchRequest.source()).thenReturn(source);
+        SearchPhaseContext searchPhaseContext = mock(SearchPhaseContext.class);
+        when(searchPhaseContext.getRequest()).thenReturn(searchRequest);
+        when(searchPhaseContext.getNumShards()).thenReturn(1);
+
+        NormalizationProcessorWorkflowExecuteRequest request = NormalizationProcessorWorkflowExecuteRequest.builder()
+            .querySearchResults(querySearchResults)
+            .fetchSearchResultOptional(Optional.of(fetchSearchResult))
+            .normalizationTechnique(ScoreNormalizationFactory.DEFAULT_METHOD)
+            .combinationTechnique(ScoreCombinationFactory.DEFAULT_METHOD)
+            .searchPhaseContext(searchPhaseContext)
+            .build();
+
+        normalizationProcessorWorkflow.execute(request);
+
+        assertEquals(0, fetchSearchResult.hits().getHits().length);
+        TestUtils.assertQueryResultScores(querySearchResults);
+    }
+
     public void testFetchResultsAndNoCache_whenOneShardAndMultipleNodesAndMismatchResults_thenFail() {
         NormalizationProcessorWorkflow normalizationProcessorWorkflow = spy(
             new NormalizationProcessorWorkflow(new ScoreNormalizer(), new ScoreCombiner())
