@@ -298,7 +298,7 @@ public class SemanticFieldProcessorIT extends BaseNeuralSearchIT {
     public void testReuseExistingEmbedding_withoutRouting_thenNoSecondInference() throws Exception {
         // Control for the routed test below: confirms the predict-count signal detects reuse at all.
         String modelId = prepareSparseEncodingModel();
-        loadModel(modelId);
+        loadAndWaitForModelToBeReady(modelId);
         createIndexWithModelId(INDEX_WITH_SPARSE_MODEL, "semantic/SemanticIndexMappingsSkipExistingEmbedding.json", modelId);
 
         ingestDocument(INDEX_WITH_SPARSE_MODEL, INGEST_DOC1, "1");
@@ -310,7 +310,7 @@ public class SemanticFieldProcessorIT extends BaseNeuralSearchIT {
 
     public void testReuseExistingEmbedding_whenRoutingRequired_thenNoSecondInference() throws Exception {
         String modelId = prepareSparseEncodingModel();
-        loadModel(modelId);
+        loadAndWaitForModelToBeReady(modelId);
         createIndexWithModelId(
             INDEX_WITH_SPARSE_MODEL,
             "semantic/SemanticIndexMappingsSkipExistingEmbeddingWithRequiredRouting.json",
@@ -386,7 +386,7 @@ public class SemanticFieldProcessorIT extends BaseNeuralSearchIT {
 
     public void testReuseExitEmbedding_withSparseModel() throws Exception {
         String modelId = prepareSparseEncodingModel();
-        loadModel(modelId);
+        loadAndWaitForModelToBeReady(modelId);
         createIndexWithModelId(INDEX_WITH_SPARSE_MODEL, "semantic/SemanticIndexMappingsSkipExistingEmbedding.json", modelId);
 
         // Initial ingestion
