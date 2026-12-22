@@ -14,6 +14,8 @@ import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldDoc;
@@ -1559,6 +1561,37 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
         reader.close();
         writer.close();
         directory.close();
+    }
+
+    public void testCollapse_whenEvictionSpansBulkScorerWindows_thenHitCountRemainsExact() throws IOException {
+        final int docCount = 4100;
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, orderPreservingIndexWriterConfig())) {
+            for (int i = 0; i < docCount; i++) {
+                addKeywordDoc(writer, i, "text", i, "group" + i);
+            }
+            writer.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                assertEquals(1, reader.leaves().size());
+                // The sixth group evicts a score-1 hit. The last four hits tie that score in the next 4096-doc window.
+                BooleanQuery query = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST)
+                    .add(NumericDocValuesField.newSlowExactQuery(INT_FIELD_NAME, numHits), BooleanClause.Occur.SHOULD)
+                    .build();
+                HybridQuery hybridQuery = new HybridQuery(List.of(query), HybridQueryContext.builder().paginationDepth(numHits).build());
+                HybridCollapsingTopDocsCollector<?> collector = HybridCollapsingTopDocsCollector.createKeyword(
+                    COLLAPSE_FIELD_NAME,
+                    new KeywordFieldMapper.KeywordFieldType(COLLAPSE_FIELD_NAME),
+                    new Sort(SortField.FIELD_SCORE),
+                    numHits,
+                    new HitsThresholdChecker(docCount + 1)
+                );
+                new IndexSearcher(reader).search(hybridQuery, collector);
+
+                CollapseTopFieldDocs result = collector.topDocs().getFirst();
+                assertEquals(numHits, result.scoreDocs.length);
+                assertEquals(docCount, result.totalHits.value());
+                assertEquals(TotalHits.Relation.EQUAL_TO, result.totalHits.relation());
+            }
+        }
     }
 
     public void testCollapse_whenScoreTiedAcrossBulkScorerWindowsAndSortByScoreThenField_thenTopNByTiebreaker() throws IOException {
