@@ -4,6 +4,10 @@
  */
 package org.opensearch.neuralsearch.query;
 
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.client.WarningsHandler;
+import org.opensearch.client.RequestOptions;
+import org.opensearch.client.Request;
 import org.opensearch.neuralsearch.BaseNeuralSearchIT;
 
 import static org.opensearch.neuralsearch.util.TestUtils.objectToFloat;
@@ -299,6 +303,39 @@ public class NeuralSparseQueryIT extends BaseNeuralSearchIT {
         assertEquals("1", firstInnerHit.get("_id"));
         float minExpectedScore = computeExpectedScore(modelId, testRankFeaturesDoc, TEST_QUERY_TEXT);
         assertTrue(minExpectedScore < objectToFloat(firstInnerHit.get("_score")));
+    }
+
+    /**
+     * bert-uncased has no Japanese vocabulary, so it analyzes the query text into only [UNK]. The clause then matches
+     * nothing, and the other clauses of a compound query still match.
+     */
+    @SneakyThrows
+    public void testQueryTextAndAnalyzer_whenOnlyUnknownTokens_thenMatchNothingAndKeepOtherClauses() {
+        try {
+            initializeIndexIfNotExist(TEST_TEXT_AND_NEURAL_SPARSE_FIELD_INDEX_NAME);
+            NeuralSparseQueryBuilder onlyUnknownTokens = new NeuralSparseQueryBuilder().fieldName(TEST_NEURAL_SPARSE_FIELD_NAME_1)
+                .queryText("パソコン")
+                .searchAnalyzer("bert-uncased");
+            assertEquals(0, getHitCount(search(TEST_TEXT_AND_NEURAL_SPARSE_FIELD_INDEX_NAME, onlyUnknownTokens, 1)));
+
+            Request request = new Request("POST", "/" + TEST_TEXT_AND_NEURAL_SPARSE_FIELD_INDEX_NAME + "/_search");
+            request.setJsonEntity(new SearchSourceBuilder().query(onlyUnknownTokens).toString());
+            RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder();
+            options.setWarningsHandler(WarningsHandler.PERMISSIVE);
+            request.setOptions(options);
+            assertEquals(
+                List.of(
+                    "[neural_sparse] every token of query_text was analyzed into [UNK] by analyzer [bert-uncased], so the query cannot match any document. If the sparse model is multilingual, use a matching analyzer such as [mbert-uncased]."
+                ),
+                client().performRequest(request).getWarnings()
+            );
+
+            BoolQueryBuilder boolQueryBuilder = new BoolQueryBuilder().should(onlyUnknownTokens)
+                .should(new MatchQueryBuilder(TEST_TEXT_FIELD_NAME_1, TEST_QUERY_TEXT));
+            assertEquals(1, getHitCount(search(TEST_TEXT_AND_NEURAL_SPARSE_FIELD_INDEX_NAME, boolQueryBuilder, 1)));
+        } finally {
+            wipeOfTestResources(TEST_TEXT_AND_NEURAL_SPARSE_FIELD_INDEX_NAME, null, null, null);
+        }
     }
 
     @SneakyThrows
