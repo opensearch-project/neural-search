@@ -33,6 +33,7 @@ public class HybridAggregationProcessor implements AggregationProcessor {
 
     @Override
     public void postProcess(SearchContext context) {
+        // keep in sync with HybridQueryFetchWindowListener, which applies the same window when the request cache answers the query
         if (context.numberOfShards() == 1 && isHybridQuery(context.query(), context)) {
             // In case of Hybrid Query single shard, the normalization process would run after the fetch phase execution.
             // The fetch phase will run right after the Query Phase and therefore need the right number size of docIds to be loaded.
