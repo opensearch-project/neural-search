@@ -20,6 +20,7 @@ import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.analysis.tokenattributes.PayloadAttribute;
 import org.apache.lucene.analysis.tokenattributes.TypeAttribute;
 import org.apache.lucene.document.FeatureField;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.Query;
@@ -28,6 +29,7 @@ import org.opensearch.OpenSearchException;
 import org.opensearch.Version;
 import org.opensearch.action.IndicesRequest;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.core.ParseField;
@@ -63,6 +65,7 @@ import org.opensearch.transport.client.Client;
 import java.io.IOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -99,6 +102,8 @@ public class NeuralSparseQueryBuilder extends AbstractNeuralQueryBuilder<NeuralS
     private static MLCommonsClientAccessor ML_CLIENT;
     private static final String DEFAULT_ANALYZER = "bert-uncased";
     private static final String UNKNOWN_TOKEN = "[UNK]";
+    // Returned by getQueryTokens when the analyzer produced only [UNK]; doToQuery compares it by identity
+    private static final Map<String, Float> ONLY_UNKNOWN_TOKENS = Collections.unmodifiableMap(new HashMap<>());
     private static final AsymmetricTextEmbeddingParameters TOKEN_ID_PARAMETER = AsymmetricTextEmbeddingParameters.builder()
         .sparseEmbeddingFormat(SparseEmbeddingFormat.TOKEN_ID)
         .build();
@@ -539,9 +544,9 @@ public class NeuralSparseQueryBuilder extends AbstractNeuralQueryBuilder<NeuralS
                 );
             }
             boolean shouldUserQueryTokenId = shouldInferenceWithTokenIdResponse(context);
-            if (shouldUserQueryTokenId) {
-                // Token IDs hide which tokens are [UNK], so check the word tokens first
-                validateNotOnlyUnknownTokens(analyzeToWords(luceneAnalyzer));
+            // Token IDs hide which tokens are [UNK], so check the word tokens first
+            if (shouldUserQueryTokenId && isOnlyUnknownTokens(analyzeToWords(luceneAnalyzer))) {
+                return ONLY_UNKNOWN_TOKENS;
             }
             try (TokenStream stream = luceneAnalyzer.tokenStream(fieldName, queryText)) {
                 stream.reset();
@@ -561,8 +566,8 @@ public class NeuralSparseQueryBuilder extends AbstractNeuralQueryBuilder<NeuralS
                     }
                 }
                 stream.end();
-                if (!shouldUserQueryTokenId) {
-                    validateNotOnlyUnknownTokens(queryTokens.keySet());
+                if (!shouldUserQueryTokenId && isOnlyUnknownTokens(queryTokens.keySet())) {
+                    return ONLY_UNKNOWN_TOKENS;
                 }
 
                 return switch (neuralSparseQueryTwoPhaseInfo.getStatus()) {
@@ -592,7 +597,7 @@ public class NeuralSparseQueryBuilder extends AbstractNeuralQueryBuilder<NeuralS
         Set<String> words = new HashSet<>();
         try (TokenStream stream = luceneAnalyzer.tokenStream(fieldName, queryText)) {
             stream.reset();
-            // The type attribute survives token stream reuse, so set it explicitly
+            // A pass that failed before end() leaves the reused stream in token ID mode, so set the type explicitly
             stream.addAttribute(TypeAttribute.class).setType(SparseEmbeddingFormat.WORD.toString());
             CharTermAttribute term = stream.addAttribute(CharTermAttribute.class);
             while (stream.incrementToken()) {
@@ -605,18 +610,24 @@ public class NeuralSparseQueryBuilder extends AbstractNeuralQueryBuilder<NeuralS
         return words;
     }
 
-    private void validateNotOnlyUnknownTokens(Set<String> tokens) {
-        if (!tokens.isEmpty() && tokens.stream().allMatch(UNKNOWN_TOKEN::equals)) {
-            throw new IllegalArgumentException(
-                String.format(
-                    Locale.ROOT,
-                    "[%s] query_text was analyzed into only unknown tokens %s by analyzer [%s]. Use an analyzer that matches the sparse model, for example [mbert-uncased] for multilingual models.",
-                    NAME,
-                    UNKNOWN_TOKEN,
-                    searchAnalyzer
-                )
-            );
+    /**
+     * True when every token is [UNK]. Such a query cannot match any document, so this adds a response warning and the
+     * caller matches nothing; failing the request would also fail the other clauses of a hybrid or bool query.
+     */
+    private boolean isOnlyUnknownTokens(Set<String> tokens) {
+        if (tokens.isEmpty() || !tokens.stream().allMatch(UNKNOWN_TOKEN::equals)) {
+            return false;
         }
+        HeaderWarning.addWarning(
+            String.format(
+                Locale.ROOT,
+                "[%s] every token of query_text was analyzed into %s by analyzer [%s], so the query cannot match any document. If the sparse model is multilingual, use a matching analyzer such as [mbert-uncased].",
+                NAME,
+                UNKNOWN_TOKEN,
+                searchAnalyzer
+            )
+        );
+        return true;
     }
 
     @Override
@@ -630,6 +641,9 @@ public class NeuralSparseQueryBuilder extends AbstractNeuralQueryBuilder<NeuralS
             }
         }
         Map<String, Float> queryTokens = getQueryTokens(context);
+        if (queryTokens == ONLY_UNKNOWN_TOKENS) {
+            return new MatchNoDocsQuery("[" + NAME + "] query_text was analyzed into only " + UNKNOWN_TOKEN);
+        }
         BooleanQuery.Builder builder = new BooleanQuery.Builder();
         for (Map.Entry<String, Float> entry : queryTokens.entrySet()) {
             builder.add(FeatureField.newLinearQuery(fieldName, entry.getKey(), entry.getValue()), BooleanClause.Occur.SHOULD);

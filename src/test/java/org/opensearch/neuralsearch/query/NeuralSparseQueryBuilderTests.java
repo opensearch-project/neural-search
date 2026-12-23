@@ -4,6 +4,8 @@
  */
 package org.opensearch.neuralsearch.query;
 
+import java.util.Arrays;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import lombok.SneakyThrows;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.lucene.analysis.Analyzer;
@@ -1367,17 +1369,48 @@ public class NeuralSparseQueryBuilderTests extends OpenSearchTestCase {
         assertEquals(2.34f, queryTokens.get("world"), 0f);
     }
 
-    public void testGetQueryTokens_whenAnalyzerOutputsOnlyUnknownTokens_thenThrowException() {
+    private static final String ONLY_UNKNOWN_TOKENS_WARNING =
+        "[neural_sparse] every token of query_text was analyzed into [UNK] by analyzer [default], so the query cannot match any document. If the sparse model is multilingual, use a matching analyzer such as [mbert-uncased].";
+
+    public void testGetQueryTokens_whenAnalyzerOutputsOnlyUnknownTokens_thenWarnAndReturnNoTokens() {
         QueryShardContext context = mockContextWithBertLikeAnalyzer(null, "[UNK]", "[UNK]");
         NeuralSparseQueryBuilder queryBuilder = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
             .queryText("パソコン")
             .searchAnalyzer(DEFAULT_ANALYZER);
 
-        IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, () -> queryBuilder.getQueryTokens(context));
-        assertEquals(
-            "[neural_sparse] query_text was analyzed into only unknown tokens [UNK] by analyzer [default]. Use an analyzer that matches the sparse model, for example [mbert-uncased] for multilingual models.",
-            exception.getMessage()
-        );
+        assertEquals(Map.of(), queryBuilder.getQueryTokens(context));
+        assertWarnings(ONLY_UNKNOWN_TOKENS_WARNING);
+    }
+
+    @SneakyThrows
+    public void testDoToQuery_whenAnalyzerOutputsOnlyUnknownTokens_thenMatchNoDocs() {
+        QueryShardContext context = mockContextWithBertLikeAnalyzer("rank_features", "[UNK]", "[UNK]");
+        NeuralSparseQueryBuilder queryBuilder = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
+            .queryText("パソコン")
+            .searchAnalyzer(DEFAULT_ANALYZER);
+
+        assertTrue(queryBuilder.doToQuery(context) instanceof MatchNoDocsQuery);
+        assertWarnings(ONLY_UNKNOWN_TOKENS_WARNING);
+    }
+
+    public void testGetQueryTokens_whenSeismicAnalyzerIsReused_thenStillDetectOnlyUnknownTokens() {
+        // One context, so every call reuses the same token stream
+        QueryShardContext context = mockContextWithBertLikeAnalyzer(SparseVectorFieldMapper.CONTENT_TYPE, (String[]) null);
+        NeuralSparseQueryBuilder known = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
+            .queryText("hello")
+            .searchAnalyzer(DEFAULT_ANALYZER);
+        NeuralSparseQueryBuilder failing = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
+            .queryText("boom")
+            .searchAnalyzer(DEFAULT_ANALYZER);
+        NeuralSparseQueryBuilder unknown = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
+            .queryText("パソコン")
+            .searchAnalyzer(DEFAULT_ANALYZER);
+
+        assertEquals(Map.of("7592", 1f), known.getQueryTokens(context));
+        // A pass that fails before end() leaves the stream's type attribute at token ID
+        assertThrows(OpenSearchException.class, () -> failing.getQueryTokens(context));
+        assertEquals(Map.of(), unknown.getQueryTokens(context));
+        assertWarnings(ONLY_UNKNOWN_TOKENS_WARNING);
     }
 
     public void testGetQueryTokens_whenAnalyzerOutputsSomeUnknownTokens_thenReturnTokens() {
@@ -1389,14 +1422,14 @@ public class NeuralSparseQueryBuilderTests extends OpenSearchTestCase {
         assertEquals(Map.of("[UNK]", 1f, "hello", 1f), queryBuilder.getQueryTokens(context));
     }
 
-    public void testGetQueryTokens_whenSeismicAndAnalyzerOutputsOnlyUnknownTokens_thenThrowException() {
+    public void testGetQueryTokens_whenSeismicAndAnalyzerOutputsOnlyUnknownTokens_thenWarnAndReturnNoTokens() {
         QueryShardContext context = mockContextWithBertLikeAnalyzer(SparseVectorFieldMapper.CONTENT_TYPE, "[UNK]", "[UNK]");
         NeuralSparseQueryBuilder queryBuilder = new NeuralSparseQueryBuilder().fieldName(FIELD_NAME)
             .queryText("パソコン")
             .searchAnalyzer(DEFAULT_ANALYZER);
 
-        IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, () -> queryBuilder.getQueryTokens(context));
-        assertTrue(exception.getMessage().contains("only unknown tokens [UNK]"));
+        assertEquals(Map.of(), queryBuilder.getQueryTokens(context));
+        assertWarnings(ONLY_UNKNOWN_TOKENS_WARNING);
     }
 
     public void testGetQueryTokens_whenSeismicAndAnalyzerOutputsKnownTokens_thenReturnTokenIds() {
@@ -1440,28 +1473,34 @@ public class NeuralSparseQueryBuilderTests extends OpenSearchTestCase {
 
     /**
      * Mocks a shard context whose analyzer, like HFModelTokenizer, emits the given words, or their BERT token IDs when the
-     * type attribute asks for token IDs. As in HFModelTokenizer, the type attribute survives clearAttributes().
+     * type attribute asks for token IDs. As in HFModelTokenizer, the type attribute survives clearAttributes(). With null
+     * words it tokenizes the query text on whitespace and maps words outside its vocabulary to [UNK]; the word "boom"
+     * fails in token ID mode.
      */
     private QueryShardContext mockContextWithBertLikeAnalyzer(String fieldTypeName, String... words) {
-        Map<String, Integer> vocab = Map.of("[UNK]", 100, "hello", 7592);
+        Map<String, Integer> vocab = Map.of("[UNK]", 100, "hello", 7592, "boom", 8797);
         Analyzer analyzer = new Analyzer() {
             @Override
             protected TokenStreamComponents createComponents(String s) {
                 Tokenizer tokenizer = new Tokenizer() {
                     private int idx = 0;
+                    private String[] tokens = words;
                     private final CharTermAttribute termAtt = addAttribute(CharTermAttribute.class);
                     private final TypeAttribute typeAtt = addAttribute(TypeAttribute.class);
 
                     @Override
-                    public boolean incrementToken() {
+                    public boolean incrementToken() throws IOException {
                         String type = typeAtt.type();
                         clearAttributes();
                         typeAtt.setType(type);
-                        if (idx >= words.length) {
+                        if (idx >= tokens.length) {
                             return false;
                         }
-                        String word = words[idx++];
+                        String word = tokens[idx++];
                         boolean tokenId = SparseEmbeddingFormat.TOKEN_ID.toString().equalsIgnoreCase(type);
+                        if (tokenId && "boom".equals(word)) {
+                            throw new IOException("boom");
+                        }
                         termAtt.append(tokenId ? String.valueOf(vocab.get(word)) : word);
                         return true;
                     }
@@ -1470,6 +1509,15 @@ public class NeuralSparseQueryBuilderTests extends OpenSearchTestCase {
                     public void reset() throws IOException {
                         super.reset();
                         idx = 0;
+                        if (words == null) {
+                            StringBuilder text = new StringBuilder();
+                            for (int c = input.read(); c != -1; c = input.read()) {
+                                text.append((char) c);
+                            }
+                            tokens = Arrays.stream(text.toString().trim().split("\\s+"))
+                                .map(word -> vocab.containsKey(word) ? word : "[UNK]")
+                                .toArray(String[]::new);
+                        }
                     }
                 };
                 return new TokenStreamComponents(tokenizer, tokenizer);
