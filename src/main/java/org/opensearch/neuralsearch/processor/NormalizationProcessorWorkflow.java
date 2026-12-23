@@ -135,17 +135,8 @@ public class NormalizationProcessorWorkflow {
             querySearchResults,
             fetchSearchResultOptional,
             unprocessedDocIds,
-            combineScoresDTO.getFromValueForSingleShard(),
-            isZeroSizeRequest(request)
+            combineScoresDTO.getFromValueForSingleShard()
         );
-    }
-
-    private boolean isZeroSizeRequest(final NormalizationProcessorWorkflowExecuteRequest request) {
-        SearchPhaseContext searchPhaseContext = request.getSearchPhaseContext();
-        return Objects.nonNull(searchPhaseContext)
-            && Objects.nonNull(searchPhaseContext.getRequest())
-            && Objects.nonNull(searchPhaseContext.getRequest().source())
-            && searchPhaseContext.getRequest().source().size() == 0;
     }
 
     private boolean getIsSingleShard(final NormalizationProcessorWorkflowExecuteRequest request) {
@@ -394,12 +385,9 @@ public class NormalizationProcessorWorkflow {
         final List<QuerySearchResult> querySearchResults,
         final Optional<FetchSearchResult> fetchSearchResultOptional,
         final List<Integer> docIds,
-        final int fromValueForSingleShard,
-        final boolean isZeroSizeRequest
+        final int fromValueForSingleShard
     ) {
-        // A size:0 request intentionally fetches no hits. The cached query phase may still carry the hybrid candidate
-        // window, but there are no fetched documents whose scores or order need to be rewritten.
-        if (fetchSearchResultOptional.isEmpty() || isZeroSizeRequest) {
+        if (fetchSearchResultOptional.isEmpty()) {
             return;
         }
         // fetch results have list of document content, that includes start/stop and

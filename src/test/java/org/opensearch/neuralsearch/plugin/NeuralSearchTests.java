@@ -38,6 +38,7 @@ import org.opensearch.action.support.ActionFilter;
 import org.opensearch.neuralsearch.mapper.SemanticFieldMapper;
 import org.opensearch.neuralsearch.mappingtransformer.SemanticMappingTransformer;
 import org.opensearch.neuralsearch.search.HybridQuerySearchRequestFilter;
+import org.opensearch.neuralsearch.search.query.HybridQueryFetchWindowListener;
 import org.opensearch.neuralsearch.processor.NeuralQueryEnricherProcessor;
 import org.opensearch.neuralsearch.processor.NeuralSparseTwoPhaseProcessor;
 import org.opensearch.neuralsearch.processor.NormalizationProcessor;
@@ -425,6 +426,15 @@ public class NeuralSearchTests extends OpenSearchQueryTestCase {
         plugin.onIndexModule(indexModule);
 
         Mockito.verify(indexModule, Mockito.never()).addIndexEventListener(Mockito.any(IndexEventListener.class));
+    }
+
+    public void testOnIndexModule_thenHybridQueryFetchWindowListenerRegistered() {
+        IndexModule indexModule = mock(IndexModule.class);
+        when(indexModule.getSettings()).thenReturn(Settings.EMPTY);
+
+        plugin.onIndexModule(indexModule);
+
+        Mockito.verify(indexModule).addSearchOperationListener(Mockito.any(HybridQueryFetchWindowListener.class));
     }
 
     public void testGetCustomCodecServiceFactory_withSparseIndex_returnsCodecFactory() {
