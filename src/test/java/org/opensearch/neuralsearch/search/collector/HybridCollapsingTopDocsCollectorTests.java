@@ -14,6 +14,8 @@ import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldDoc;
@@ -23,6 +25,7 @@ import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.grouping.CollapseTopFieldDocs;
 import org.apache.lucene.store.Directory;
@@ -1095,10 +1098,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
         directory.close();
     }
 
-    /**
-     * Test that minScores on HybridSubQueryScorer are updated when groups are evicted (sort by score).
-     */
-    public void testCollapse_whenGroupsEvictedSortByScore_thenMinScoresUpdated() throws IOException {
+    public void testCollapse_whenGroupsEvictedBeforeHitsThreshold_thenMinScoresNotPropagated() throws IOException {
         Directory directory = newDirectory();
         IndexWriter writer = new IndexWriter(directory, orderPreservingIndexWriterConfig());
 
@@ -1141,8 +1141,9 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             leafCollector.collect(i);
         }
 
-        // After 10 groups with numHits=5, minScores should have been updated from evictions
-        assertTrue("minScores should be > 0 after evictions", hybridScorer.getMinScores()[0] > 0.0f);
+        // The bulk scorer must still visit every match while the hit count is exact.
+        assertEquals(0.0f, hybridScorer.getMinScores()[0], 0.0f);
+        assertEquals(TotalHits.Relation.EQUAL_TO, collector.topDocs().get(0).totalHits.relation());
 
         reader.close();
         writer.close();
@@ -1368,7 +1369,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             numHits,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(numHits)
         );
 
         Weight weight = mock(Weight.class);
@@ -1429,7 +1430,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             2,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(2)
         );
 
         Weight weight = mock(Weight.class);
@@ -1479,7 +1480,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             2,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(2)
         );
 
         Weight weight = mock(Weight.class);
@@ -1501,6 +1502,11 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
 
         // Propagation is still wanted for descending sort
         assertTrue("minScores should be raised for descending sort", hybridScorer.getMinScores()[0] > 0.0f);
+        CollapseTopFieldDocs result = collector.topDocs().get(0);
+        assertEquals(4, collector.getTotalHits());
+        assertEquals(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO, result.totalHits.relation());
+        assertEquals(3, result.scoreDocs[0].doc);
+        assertEquals(2, result.scoreDocs[1].doc);
 
         reader.close();
         writer.close();
@@ -1528,7 +1534,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             2,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(2)
         );
 
         Weight weight = mock(Weight.class);
@@ -1555,6 +1561,37 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
         reader.close();
         writer.close();
         directory.close();
+    }
+
+    public void testCollapse_whenEvictionSpansBulkScorerWindows_thenHitCountRemainsExact() throws IOException {
+        final int docCount = 4100;
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, orderPreservingIndexWriterConfig())) {
+            for (int i = 0; i < docCount; i++) {
+                addKeywordDoc(writer, i, "text", i, "group" + i);
+            }
+            writer.forceMerge(1);
+            try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                assertEquals(1, reader.leaves().size());
+                // The sixth group evicts a score-1 hit. The last four hits tie that score in the next 4096-doc window.
+                BooleanQuery query = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST)
+                    .add(NumericDocValuesField.newSlowExactQuery(INT_FIELD_NAME, numHits), BooleanClause.Occur.SHOULD)
+                    .build();
+                HybridQuery hybridQuery = new HybridQuery(List.of(query), HybridQueryContext.builder().paginationDepth(numHits).build());
+                HybridCollapsingTopDocsCollector<?> collector = HybridCollapsingTopDocsCollector.createKeyword(
+                    COLLAPSE_FIELD_NAME,
+                    new KeywordFieldMapper.KeywordFieldType(COLLAPSE_FIELD_NAME),
+                    new Sort(SortField.FIELD_SCORE),
+                    numHits,
+                    new HitsThresholdChecker(docCount + 1)
+                );
+                new IndexSearcher(reader).search(hybridQuery, collector);
+
+                CollapseTopFieldDocs result = collector.topDocs().getFirst();
+                assertEquals(numHits, result.scoreDocs.length);
+                assertEquals(docCount, result.totalHits.value());
+                assertEquals(TotalHits.Relation.EQUAL_TO, result.totalHits.relation());
+            }
+        }
     }
 
     public void testCollapse_whenScoreTiedAcrossBulkScorerWindowsAndSortByScoreThenField_thenTopNByTiebreaker() throws IOException {
@@ -1587,7 +1624,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
             fieldType,
             sort,
             topNGroups,
-            new HitsThresholdChecker(Integer.MAX_VALUE)
+            new HitsThresholdChecker(topNGroups)
         );
 
         IndexSearcher searcher = new IndexSearcher(reader);

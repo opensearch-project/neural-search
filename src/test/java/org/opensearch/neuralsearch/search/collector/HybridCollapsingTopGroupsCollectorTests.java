@@ -16,7 +16,6 @@ import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
-import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.LeafCollector;
@@ -865,10 +864,7 @@ public class HybridCollapsingTopGroupsCollectorTests extends HybridCollectorTest
         directory.close();
     }
 
-    /**
-     * Test that minScores on HybridSubQueryScorer are updated when groups are evicted (sort by score).
-     */
-    public void testCollapse_whenGroupsEvictedSortByScore_thenMinScoresNotPropagated() throws IOException {
+    public void testCollapse_whenGroupsEvictedAfterHitsThreshold_thenMinScoresNotPropagated() throws IOException {
         Directory directory = newDirectory();
         IndexWriter writer = new IndexWriter(directory, orderPreservingIndexWriterConfig());
 
@@ -889,7 +885,7 @@ public class HybridCollapsingTopGroupsCollectorTests extends HybridCollectorTest
             fieldType,
             sort,
             numHits,
-            new HitsThresholdChecker(TOTAL_HITS_UP_TO)
+            new HitsThresholdChecker(numHits)
         );
 
         Weight weight = mock(Weight.class);
@@ -1640,7 +1636,7 @@ public class HybridCollapsingTopGroupsCollectorTests extends HybridCollectorTest
         directory.close();
     }
 
-    public void testCollapse_whenHitsThresholdReached_thenCollectionTerminatesWithLowerBoundRelation() throws IOException {
+    public void testCollapse_whenHitsThresholdReached_thenHigherScoringGroupStillWins() throws IOException {
         Directory directory = newDirectory();
         IndexWriter writer = new IndexWriter(directory, orderPreservingIndexWriterConfig());
 
@@ -1659,7 +1655,7 @@ public class HybridCollapsingTopGroupsCollectorTests extends HybridCollectorTest
             COLLAPSE_FIELD_NAME,
             fieldType,
             sort,
-            numHits,
+            2,
             new HitsThresholdChecker(2)
         );
 
@@ -1678,13 +1674,16 @@ public class HybridCollapsingTopGroupsCollectorTests extends HybridCollectorTest
 
         hybridScorer.resetScores();
         hybridScorer.getSubQueryScores()[0] = 0.8f;
-        expectThrows(CollectionTerminatedException.class, () -> leafCollector.collect(1));
+        leafCollector.collect(1);
 
-        // The doc that tripped the threshold is counted in the total but not collected into groups
+        hybridScorer.resetScores();
+        hybridScorer.getSubQueryScores()[0] = 1.0f;
+        leafCollector.collect(2);
+
         List<CollapseTopFieldDocs> topDocs = collector.topDocs();
         assertEquals(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO, topDocs.get(0).totalHits.relation());
-        assertEquals(List.of("groupA"), collapseValueStrings(topDocs.get(0)));
-        assertEquals(2, collector.getTotalHits());
+        assertEquals(List.of("groupC", "groupA"), collapseValueStrings(topDocs.get(0)));
+        assertEquals(3, collector.getTotalHits());
 
         reader.close();
         writer.close();

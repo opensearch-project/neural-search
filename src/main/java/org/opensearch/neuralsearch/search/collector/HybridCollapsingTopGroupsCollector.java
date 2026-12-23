@@ -8,7 +8,6 @@ import lombok.NonNull;
 import lombok.Setter;
 import lombok.extern.log4j.Log4j2;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.LeafCollector;
@@ -295,7 +294,6 @@ public class HybridCollapsingTopGroupsCollector<T> implements HybridSearchCollec
                 hitsThresholdChecker.incrementHitCount();
                 if (hitsThresholdChecker.isThresholdReached()) {
                     setTotalHitsRelation(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO);
-                    throw new CollectionTerminatedException();
                 }
             }
         };
