@@ -17,7 +17,6 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BulkScorer;
-import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
@@ -158,7 +157,7 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
         directory.close();
     }
 
-    public void testCollapse_whenHitCountExceedsThreshold_thenCollectionTerminatesWithLowerBoundRelation() throws IOException {
+    public void testCollapse_whenHitCountExceedsThreshold_thenRelationIsLowerBoundAndCollectionContinues() throws IOException {
         Directory directory = newDirectory();
         IndexWriter writer = new IndexWriter(directory, orderPreservingIndexWriterConfig());
         addKeywordDoc(writer, 0, "text0", 100, "groupA");
@@ -197,10 +196,12 @@ public class HybridCollapsingTopDocsCollectorTests extends HybridCollectorTestCa
         // The third doc exceeds the threshold, matching Lucene's TopScoreDocCollector
         hybridScorer.resetScores();
         hybridScorer.getSubQueryScores()[0] = 0.7f;
-        expectThrows(CollectionTerminatedException.class, () -> leafCollector.collect(2));
+        leafCollector.collect(2);
 
+        // The threshold only makes the hit count a lower bound; collection continues so later groups are still kept
         List<CollapseTopFieldDocs> topDocs = collector.topDocs();
         assertEquals(TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO, topDocs.get(0).totalHits.relation());
+        assertEquals(3, topDocs.get(0).scoreDocs.length);
         assertEquals(3, collector.getTotalHits());
 
         reader.close();
