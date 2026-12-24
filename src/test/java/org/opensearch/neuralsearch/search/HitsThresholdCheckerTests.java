@@ -4,12 +4,48 @@
  */
 package org.opensearch.neuralsearch.search;
 
+import java.util.Collections;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import org.apache.lucene.search.ScoreMode;
 import org.opensearch.neuralsearch.query.OpenSearchQueryTestCase;
 
 public class HitsThresholdCheckerTests extends OpenSearchQueryTestCase {
+
+    public void testThresholdReached_whenSlicesIncrementConcurrently_thenMatchesSequentialCounting() throws Exception {
+        int slices = 4;
+        int hitsPerSlice = 25_000;
+        int totalHits = slices * hitsPerSlice;
+        HitsThresholdChecker shared = new HitsThresholdChecker(totalHits);
+        CyclicBarrier start = new CyclicBarrier(slices);
+        Callable<Void> collect = () -> {
+            start.await();
+            for (int i = 0; i < hitsPerSlice; i++) {
+                shared.incrementHitCount();
+            }
+            return null;
+        };
+        try (ExecutorService executor = Executors.newFixedThreadPool(slices)) {
+            for (Future<Void> task : executor.invokeAll(Collections.nCopies(slices, collect), 60, TimeUnit.SECONDS)) {
+                task.get();
+            }
+        }
+
+        // Check both counts around the boundary without assuming whether equality trips the threshold.
+        HitsThresholdChecker sequential = new HitsThresholdChecker(totalHits);
+        for (int i = 0; i < totalHits; i++) {
+            sequential.incrementHitCount();
+        }
+        assertEquals(sequential.isThresholdReached(), shared.isThresholdReached());
+        shared.incrementHitCount();
+        assertTrue(shared.isThresholdReached());
+    }
 
     public void testThresholdReached_whenIncrementCount_thenThresholdReached() {
         HitsThresholdChecker hitsThresholdChecker = new HitsThresholdChecker(5);

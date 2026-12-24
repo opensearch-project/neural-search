@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 * [Hybrid Query] Fix inaccurate hits.total.value on hybrid queries with a small size, caused by top-k heap eviction feeding min-competitive-score pruning before track_total_hits' threshold was reached ([opensearch-project/OpenSearch#22823](https://github.com/opensearch-project/OpenSearch/issues/22823))
 * [Seismic] Fix seismic search skipping documents or scoring them with another document's vector on a forward-index cache miss, and returning no hits on OpenSearch 3.11 ([#2130](https://github.com/opensearch-project/neural-search/pull/2130))
 * [Hybrid Query] Keep collecting competitive collapse groups after reaching the `track_total_hits` threshold ([#2137](https://github.com/opensearch-project/neural-search/pull/2137))
+* [Hybrid Query] Prevent lost updates to the shared hit counter from delaying pruning and early termination during concurrent segment search ([#XXXX](https://github.com/opensearch-project/neural-search/pull/XXXX))
 
 ### Infrastructure
 - Add SPDX license header checker and missing headers ([#1970](https://github.com/opensearch-project/neural-search/pull/1970))
