@@ -15,6 +15,7 @@ import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.neuralsearch.BaseNeuralSearchIT;
+import org.opensearch.neuralsearch.SparseTestCommon;
 
 import lombok.SneakyThrows;
 
@@ -275,6 +276,9 @@ public class HybridQueryTotalHitsThresholdIT extends BaseNeuralSearchIT {
         Request forceMerge = new Request("POST", "/" + WINDOW_INDEX + "/_forcemerge");
         forceMerge.addParameter("max_num_segments", "1");
         client().performRequest(forceMerge);
+        // Force merge does not refresh the searcher, so refresh and check that the search sees the single merged segment
+        client().performRequest(new Request("POST", "/" + WINDOW_INDEX + "/_refresh"));
+        assertEquals(1, SparseTestCommon.getSegmentCount(client(), WINDOW_INDEX));
 
         try {
             Map<String, Object> total = searchTotal(WINDOW_INDEX, hybridSearch(String.valueOf(WINDOW_SIZE), false));
