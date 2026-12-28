@@ -45,7 +45,7 @@ public class HitsThresholdChecker {
      * only when at least threshold + 1 hits match.
      */
     public boolean isThresholdReached() {
-        return hitCount > getTotalHitsThreshold();
+        return hitCount.get() > getTotalHitsThreshold();
     }
 
     public ScoreMode scoreMode() {
