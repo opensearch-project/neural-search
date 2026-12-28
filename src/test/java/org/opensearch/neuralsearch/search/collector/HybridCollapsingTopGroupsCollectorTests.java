@@ -1672,6 +1672,7 @@ public class HybridCollapsingTopGroupsCollectorTests extends HybridCollectorTest
         hybridScorer.getSubQueryScores()[0] = 0.9f;
         leafCollector.collect(0);
 
+        // The hit count lands exactly on the threshold: the count is still exact, so collection continues
         hybridScorer.resetScores();
         hybridScorer.getSubQueryScores()[0] = 0.8f;
         leafCollector.collect(1);
