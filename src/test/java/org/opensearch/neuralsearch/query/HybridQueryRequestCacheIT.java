@@ -187,11 +187,8 @@ public class HybridQueryRequestCacheIT extends BaseNeuralSearchIT {
             bulk.append(String.format(Locale.ROOT, "{\"index\": {\"_index\": \"%s\", \"_id\": \"%d\"}}\n", index, i + 1));
             bulk.append(documents.get(i)).append('\n');
         }
-        Map<String, String> bulkParams = new HashMap<>(Map.of("refresh", "true"));
-        if (routing != null) {
-            bulkParams.put("routing", routing);
-        }
-        makeRequest(client(), "POST", "/_bulk", bulkParams, toHttpEntity(bulk.toString()), null);
+        // asserts that every document was indexed, so a failed bulk cannot turn the tests into a comparison of empty responses
+        bulkIngest(bulk.toString(), null, routing);
         makeRequest(client(), "GET", "/_cluster/health/" + index, Map.of("wait_for_status", "green"), null, null);
         return index;
     }
