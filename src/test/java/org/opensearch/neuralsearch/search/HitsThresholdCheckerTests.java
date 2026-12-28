@@ -62,7 +62,19 @@ public class HitsThresholdCheckerTests extends OpenSearchQueryTestCase {
         expectThrows(IllegalArgumentException.class, () -> new HitsThresholdChecker(-1));
     }
 
-    public void testTrackThreshold_whenTrackThresholdSet_thenSuccessful() {
+    public void testIncrementHitCount_whenThresholdReached_thenCounterStops() {
+        HitsThresholdChecker checker = new HitsThresholdChecker(5);
+        for (int i = 0; i <= checker.getTotalHitsThreshold() && checker.isThresholdReached() == false; i++) {
+            checker.incrementHitCount();
+        }
+        assertTrue(checker.isThresholdReached());
+        long countAtThreshold = checker.getHitCount();
+
+        IntStream.range(0, 100).forEach(i -> checker.incrementHitCount());
+        assertEquals(countAtThreshold, checker.getHitCount());
+    }
+
+    public void testIncrementHitCount_whenTrackingAllHits_thenCounterStaysAtZero() {
         HitsThresholdChecker hitsThresholdChecker = new HitsThresholdChecker(Integer.MAX_VALUE);
         assertEquals(ScoreMode.TOP_SCORES, hitsThresholdChecker.scoreMode());
         assertFalse(hitsThresholdChecker.isThresholdReached());
@@ -70,5 +82,6 @@ public class HitsThresholdCheckerTests extends OpenSearchQueryTestCase {
         assertFalse(hitsThresholdChecker.isThresholdReached());
         IntStream.rangeClosed(1, 5).forEach((checker) -> hitsThresholdChecker.incrementHitCount());
         assertFalse(hitsThresholdChecker.isThresholdReached());
+        assertEquals(0L, hitsThresholdChecker.getHitCount());
     }
 }

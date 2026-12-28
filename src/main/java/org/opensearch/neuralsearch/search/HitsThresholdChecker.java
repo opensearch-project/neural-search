@@ -7,6 +7,7 @@ package org.opensearch.neuralsearch.search;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.lucene.search.ScoreMode;
 
 import lombok.Getter;
@@ -27,6 +28,10 @@ public class HitsThresholdChecker {
     }
 
     public void incrementHitCount() {
+        // With track_total_hits: true, no shard can reach this threshold.
+        if (getTotalHitsThreshold() == Integer.MAX_VALUE) {
+            return;
+        }
         // Once the threshold is reached, further increments cannot change the decision.
         if (isThresholdReached() == false) {
             hitCount.incrementAndGet();
@@ -39,5 +44,10 @@ public class HitsThresholdChecker {
 
     public ScoreMode scoreMode() {
         return ScoreMode.TOP_SCORES;
+    }
+
+    @VisibleForTesting
+    long getHitCount() {
+        return hitCount.get();
     }
 }
