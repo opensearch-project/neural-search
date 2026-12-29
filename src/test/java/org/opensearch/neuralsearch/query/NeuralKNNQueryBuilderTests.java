@@ -14,18 +14,12 @@ import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.knn.index.query.KNNQueryBuilder;
 import org.opensearch.test.OpenSearchTestCase;
-import org.opensearch.knn.index.SpaceType;
-import org.opensearch.knn.index.VectorDataType;
-import org.opensearch.knn.index.engine.KNNEngine;
-import org.opensearch.knn.index.engine.KNNMethodContext;
-import org.opensearch.knn.index.engine.MethodComponentContext;
-import org.opensearch.knn.index.mapper.KNNMappingConfig;
-import org.opensearch.knn.index.mapper.KNNVectorFieldType;
 import org.opensearch.core.index.Index;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.index.IndexSettings;
@@ -36,9 +30,7 @@ import org.opensearch.knn.index.query.rescore.RescoreContext;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -56,22 +48,11 @@ public class NeuralKNNQueryBuilderTests extends OpenSearchTestCase {
         super.setUp();
         mockContext = mock(QueryShardContext.class);
 
-        // Mock KNN field type
-        KNNVectorFieldType mockKNNVectorField = mock(KNNVectorFieldType.class);
-        KNNMappingConfig mockKNNMappingConfig = mock(KNNMappingConfig.class);
-        KNNMethodContext knnMethodContext = new KNNMethodContext(KNNEngine.FAISS, SpaceType.L2, MethodComponentContext.EMPTY);
-
-        when(mockKNNVectorField.getKnnMappingConfig()).thenReturn(mockKNNMappingConfig);
-        when(mockKNNMappingConfig.getKnnMethodContext()).thenReturn(Optional.of(knnMethodContext));
-        when(mockKNNVectorField.getKnnMappingConfig().getDimension()).thenReturn(3);
-        when(mockKNNVectorField.getVectorDataType()).thenReturn(VectorDataType.FLOAT);
-        when(mockKNNVectorField.typeName()).thenReturn("knn_vector");
-        when(mockKNNVectorField.name()).thenReturn(FIELD_NAME);
-
         // Mock query shard context
         Index dummyIndex = new Index("dummy", "dummy");
         when(mockContext.index()).thenReturn(dummyIndex);
-        when(mockContext.fieldMapper(eq(FIELD_NAME))).thenReturn(mockKNNVectorField);
+        MappedFieldType vectorField = KnnQueryTestFixtures.floatVectorField(FIELD_NAME, VECTOR.length);
+        when(mockContext.fieldMapper(FIELD_NAME)).thenReturn(vectorField);
 
         // Mock index settings
         IndexMetadata indexMetadata = IndexMetadata.builder("dummy")
