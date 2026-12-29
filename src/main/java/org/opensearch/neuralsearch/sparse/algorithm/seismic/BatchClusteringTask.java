@@ -90,10 +90,13 @@ public class BatchClusteringTask implements Supplier<List<Pair<BytesRef, Posting
         if (maxDocs == 0) {
             return postingClusters;
         }
+        // Allocated once per task rather than per term. No clearing between terms: the clustering below only reads the slots this
+        // term's posting list wrote, and a slot's content depends on the slot alone, since the merge's doc maps give each live
+        // document its own new doc ID, so any slot left over from an earlier term already holds that document's segment and old ID.
+        int[] newIdToFieldProducerIndex = new int[maxDocs];
+        int[] newIdToOldId = new int[maxDocs];
         try {
             for (BytesRef term : this.terms) {
-                int[] newIdToFieldProducerIndex = new int[maxDocs];
-                int[] newIdToOldId = new int[maxDocs];
                 List<DocWeight> docWeights = mergeHelper.getMergedPostingForATerm(
                     this.mergeStateFacade,
                     term,

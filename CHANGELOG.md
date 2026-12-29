@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Enhancements
 * [Seismic] Reduce per-document allocations during sparse search and preserve document ID order beyond 2^24 ([#2141](https://github.com/opensearch-project/neural-search/pull/2141))
 * [Hybrid Query] Allow `sort: [_score, <field>]` without `collapse` and page it with `search_after`, also fixes per-sub-query windows for field sorts, #2042 ([#2082](https://github.com/opensearch-project/neural-search/pull/2082))
+* [Seismic] Allocate the merge's doc ID mapping arrays once per clustering batch instead of once per term, #2120 ([#2121](https://github.com/opensearch-project/neural-search/pull/2121))
 
 ### Bug Fixes
 * [Hybrid Query] Fix hybrid queries that target one shard (a one-shard index, `routing`, or `preference=_shards`) failing with HTTP 500 or returning wrong documents when the shard request cache answers them, #2136 ([#2142](https://github.com/opensearch-project/neural-search/pull/2142))

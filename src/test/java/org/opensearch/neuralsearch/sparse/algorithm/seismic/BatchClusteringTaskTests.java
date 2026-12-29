@@ -12,6 +12,7 @@ import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.util.BytesRef;
 import org.junit.Before;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.opensearch.neuralsearch.sparse.AbstractSparseTestBase;
@@ -19,19 +20,30 @@ import org.opensearch.neuralsearch.sparse.cache.CacheKey;
 import org.opensearch.neuralsearch.sparse.codec.MergeHelper;
 import org.opensearch.neuralsearch.sparse.codec.SparseBinaryDocValuesPassThrough;
 import org.opensearch.neuralsearch.sparse.common.MergeStateFacade;
+import org.opensearch.neuralsearch.sparse.data.DocWeight;
 import org.opensearch.neuralsearch.sparse.data.PostingClusters;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class BatchClusteringTaskTests extends AbstractSparseTestBase {
+    private static final int DOCS_PER_TERM = 10;
+    private static final int OLD_ID_OFFSET = 100;
+
     private List<BytesRef> terms;
     private CacheKey key;
     @Mock
@@ -157,6 +169,72 @@ public class BatchClusteringTaskTests extends AbstractSparseTestBase {
         for (int i = 0; i < 2; ++i) {
             assertTrue(result.get(i).getRight().getClusters().isEmpty());
         }
+    }
+
+    /**
+     * One pair of doc ID mapping arrays is allocated for the whole batch, and each term still resolves its own documents through
+     * them: every vector read uses the segment and old doc ID that this term's posting list wrote for that new doc ID.
+     */
+    @SneakyThrows
+    public void testGetReusesDocIdMappingArraysAcrossTerms() {
+        // 20 new doc IDs, so each of the two terms can own a disjoint block of 10
+        when(mergeStateFacade.getMaxDocs()).thenReturn(new int[] { 10, 10 });
+        when(binaryDocValuesPassThrough.read(anyInt())).thenReturn(createVector(1, 2, 3, 4));
+
+        // Stand in for MergeHelper: write the slots this term's documents occupy, and return a DocWeight for each slot written
+        Map<String, Integer> firstNewDocIdByTerm = Map.of("term1", 0, "term2", DOCS_PER_TERM);
+        when(mergeHelper.getMergedPostingForATerm(any(), any(), any(), any(), any())).thenAnswer(invocation -> {
+            int firstNewDocId = firstNewDocIdByTerm.get(((BytesRef) invocation.getArgument(1)).utf8ToString());
+            int[] newIdToFieldProducerIndex = invocation.getArgument(3);
+            int[] newIdToOldId = invocation.getArgument(4);
+            List<DocWeight> docWeights = new ArrayList<>();
+            for (int newDocId = firstNewDocId; newDocId < firstNewDocId + DOCS_PER_TERM; ++newDocId) {
+                newIdToFieldProducerIndex[newDocId] = 0;
+                newIdToOldId[newDocId] = OLD_ID_OFFSET + newDocId;
+                docWeights.add(new DocWeight(newDocId, (byte) 1));
+            }
+            return docWeights;
+        });
+
+        BatchClusteringTask task = new BatchClusteringTask(terms, key, 0.5f, 0.3f, DOCS_PER_TERM, mergeStateFacade, fieldInfo, mergeHelper);
+
+        task.get();
+
+        // Both terms were handed the same two arrays, rather than a fresh pair each
+        ArgumentCaptor<int[]> producerIndexCaptor = ArgumentCaptor.forClass(int[].class);
+        ArgumentCaptor<int[]> oldIdCaptor = ArgumentCaptor.forClass(int[].class);
+        verify(mergeHelper, times(2)).getMergedPostingForATerm(
+            any(),
+            any(),
+            any(),
+            producerIndexCaptor.capture(),
+            oldIdCaptor.capture()
+        );
+        assertSame(
+            "Both terms should share one newIdToFieldProducerIndex array",
+            producerIndexCaptor.getAllValues().get(0),
+            producerIndexCaptor.getAllValues().get(1)
+        );
+        assertSame("Both terms should share one newIdToOldId array", oldIdCaptor.getAllValues().get(0), oldIdCaptor.getAllValues().get(1));
+
+        // Every read resolved to the old doc ID the reading term wrote, and both terms' blocks were read
+        ArgumentCaptor<Integer> readCaptor = ArgumentCaptor.forClass(Integer.class);
+        verify(binaryDocValuesPassThrough, atLeastOnce()).read(readCaptor.capture());
+        Set<Integer> oldIdsRead = new HashSet<>(readCaptor.getAllValues());
+        for (int oldId : oldIdsRead) {
+            assertTrue(
+                "Read of old doc ID " + oldId + " does not match any slot the terms wrote",
+                oldId >= OLD_ID_OFFSET && oldId < OLD_ID_OFFSET + 2 * DOCS_PER_TERM
+            );
+        }
+        assertTrue(
+            "First term's documents should have been read",
+            oldIdsRead.stream().anyMatch(oldId -> oldId < OLD_ID_OFFSET + DOCS_PER_TERM)
+        );
+        assertTrue(
+            "Second term's documents should have been read",
+            oldIdsRead.stream().anyMatch(oldId -> oldId >= OLD_ID_OFFSET + DOCS_PER_TERM)
+        );
     }
 
     public void testTermsDeepCopyInGet() {
