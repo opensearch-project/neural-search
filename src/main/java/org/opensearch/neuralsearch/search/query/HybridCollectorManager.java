@@ -89,7 +89,8 @@ public class HybridCollectorManager implements CollectorManager<Collector, Reduc
         // If the fetch phase gets executed before the normalization phase, then the result will be not paginated as per normalized score.
         // Therefore, to avoid it we will update from value in search context to 0. This will stop fetch phase to trim results prematurely.
         // Later in the normalization phase we will update QuerySearchResult object with the right from value, to handle the effective
-        // trimming of results.
+        // trimming of results. HybridQueryFetchWindowListener sets from to 0 again after every single-shard hybrid query phase
+        // with a non-empty result, on a cache miss and on a cache hit, so the fetch uses the window it sets.
         if (isSingleShard && searchContext.from() > 0) {
             searchContext.from(0);
         }
