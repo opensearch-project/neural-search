@@ -29,6 +29,10 @@ import org.opensearch.index.query.QueryBuilderVisitor;
  *
  * <p>The walker has no depth limit. Depth starts at zero for the root and is supplied to the consumer so each use can
  * choose its own limit and what reaching that limit means.
+ *
+ * <p><b>Precondition:</b> the query-builder graph must be acyclic. Identity tracking prevents duplicate consumer delivery,
+ * but it cannot stop a query builder that recursively calls its own {@code visit(NO_OP_VISITOR)}; parsed request query
+ * trees satisfy this precondition.
  */
 public final class QueryBuilderTreeWalker {
 
